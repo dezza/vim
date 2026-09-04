@@ -81,6 +81,7 @@ src/testdir/starttime
 runtime/indent/testdir/*.out
 runtime/indent/testdir/*.fail
 src/memfile_test
+src/event_core_test
 src/json_test
 src/message_test
 src/kword_test

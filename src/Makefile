@@ -1530,6 +1530,7 @@ BASIC_SRC = \
 	evalfunc.c \
 	evalvars.c \
 	evalwindow.c \
+	event_core.c \
 	ex_cmds.c \
 	ex_cmds2.c \
 	ex_docmd.c \
@@ -1659,6 +1660,8 @@ auto/wayland/ext-data-control-v1.h: auto/wayland/ext-data-control-v1.c
 auto/wayland/wlr-data-control-unstable-v1.h: auto/wayland/wlr-data-control-unstable-v1.c
 
 # Unittest files
+EVENT_CORE_TEST_SRC = event_core_test.c
+EVENT_CORE_TEST_TARGET = event_core_test$(EXEEXT)
 JSON_TEST_SRC = json_test.c
 JSON_TEST_TARGET = json_test$(EXEEXT)
 KWORD_TEST_SRC = kword_test.c
@@ -1668,11 +1671,16 @@ MEMFILE_TEST_TARGET = memfile_test$(EXEEXT)
 MESSAGE_TEST_SRC = message_test.c
 MESSAGE_TEST_TARGET = message_test$(EXEEXT)
 
-UNITTEST_SRC = $(JSON_TEST_SRC) $(KWORD_TEST_SRC) $(MEMFILE_TEST_SRC) $(MESSAGE_TEST_SRC)
-UNITTEST_TARGETS = $(JSON_TEST_TARGET) $(KWORD_TEST_TARGET) $(MEMFILE_TEST_TARGET) $(MESSAGE_TEST_TARGET)
+UNITTEST_SRC = \
+	$(EVENT_CORE_TEST_SRC) $(JSON_TEST_SRC) $(KWORD_TEST_SRC) \
+	$(MEMFILE_TEST_SRC) $(MESSAGE_TEST_SRC)
+UNITTEST_TARGETS = \
+	$(EVENT_CORE_TEST_TARGET) $(JSON_TEST_TARGET) $(KWORD_TEST_TARGET) \
+	$(MEMFILE_TEST_TARGET) $(MESSAGE_TEST_TARGET)
 # We need to put WAYLAND_SRC because the protocol files need to be generated
 # else wayland.h will error
-RUN_UNITTESTS = $(WAYLAND_SRC) run_json_test run_kword_test run_memfile_test run_message_test
+RUN_UNITTESTS = $(WAYLAND_SRC) run_event_core_test run_json_test \
+	run_kword_test run_memfile_test run_message_test
 
 # All sources, also the ones that are not configured
 ALL_LOCAL_SRC = $(BASIC_SRC) $(ALL_GUI_SRC) $(UNITTEST_SRC) $(EXTRA_SRC) \
@@ -1718,6 +1726,7 @@ OBJ_COMMON = \
 	objects/evalfunc.o \
 	objects/evalvars.o \
 	objects/evalwindow.o \
+	objects/event_core.o \
 	objects/ex_cmds.o \
 	objects/ex_cmds2.o \
 	objects/ex_docmd.o \
@@ -1838,6 +1847,15 @@ OBJ_MAIN = \
 
 OBJ = $(OBJ_COMMON) $(OBJ_MAIN)
 
+OBJ_EVENT_CORE_TEST = \
+	objects/charset.o \
+	objects/json.o \
+	objects/memfile.o \
+	objects/message.o \
+	objects/event_core_test.o
+
+EVENT_CORE_TEST_OBJ = $(OBJ_COMMON) $(OBJ_EVENT_CORE_TEST)
+
 OBJ_JSON_TEST = \
 	objects/charset.o \
 	objects/memfile.o \
@@ -1872,6 +1890,7 @@ MESSAGE_TEST_OBJ = $(OBJ_COMMON) $(OBJ_MESSAGE_TEST)
 
 ALL_OBJ = $(OBJ_COMMON) \
 	  $(OBJ_MAIN) \
+	  $(OBJ_EVENT_CORE_TEST) \
 	  $(OBJ_JSON_TEST) \
 	  $(OBJ_KWORD_TEST) \
 	  $(OBJ_MEMFILE_TEST) \
@@ -2281,6 +2300,9 @@ VIMTESTTARGET = $(VIMTARGET)
 # Execute the unittests one by one.
 unittest unittests: $(RUN_UNITTESTS)
 
+run_event_core_test: $(EVENT_CORE_TEST_TARGET)
+	$(VALGRIND) ./$(EVENT_CORE_TEST_TARGET) || exit 1; echo $* passed;
+
 run_json_test: $(JSON_TEST_TARGET)
 	$(VALGRIND) ./$(JSON_TEST_TARGET) || exit 1; echo $* passed;
 
@@ -2332,6 +2354,13 @@ testclean:
 
 # Unittests
 # It's build just like Vim to satisfy all dependencies.
+$(EVENT_CORE_TEST_TARGET): auto/config.mk $(EVENT_CORE_TEST_OBJ) objects/version.o
+	@LINK="$(PURIFY) $(SHRPENV) $(CClink) $(ALL_LIB_DIRS) $(LDFLAGS) \
+		-o $(EVENT_CORE_TEST_TARGET) $(EVENT_CORE_TEST_OBJ) $(ALL_LIBS)" \
+		MAKE="$(MAKE)" LINK_AS_NEEDED=$(LINK_AS_NEEDED) \
+		PROG="event_core_test" \
+		sh $(srcdir)/link.sh
+
 $(JSON_TEST_TARGET): auto/config.mk $(JSON_TEST_OBJ) objects/version.o
 	@LINK="$(PURIFY) $(SHRPENV) $(CClink) $(ALL_LIB_DIRS) $(LDFLAGS) \
 		-o $(JSON_TEST_TARGET) $(JSON_TEST_OBJ) $(ALL_LIBS)" \
@@ -3347,6 +3376,12 @@ objects/evalvars.o: evalvars.c
 objects/evalwindow.o: evalwindow.c
 	$(CCC) -o $@ evalwindow.c
 
+objects/event_core.o: event_core.c
+	$(CCC) -o $@ event_core.c
+
+objects/event_core_test.o: event_core_test.c
+	$(CCC) -o $@ event_core_test.c
+
 objects/ex_cmds.o: ex_cmds.c
 	$(CCC) -o $@ ex_cmds.c
 
@@ -4037,6 +4072,16 @@ objects/evalwindow.o: auto/osdef.h evalwindow.c vim.h protodef.h auto/config.h f
  beval.h structs.h regexp.h gui.h \
  libvterm/include/vterm.h libvterm/include/vterm_keycodes.h alloc.h \
  ex_cmds.h spell.h proto.h globals.h errors.h
+objects/event_core.o: auto/osdef.h event_core.c event_core.h vim.h protodef.h \
+ auto/config.h feature.h os_unix.h ascii.h keymap.h termdefs.h macros.h \
+ option.h beval.h structs.h regexp.h gui.h libvterm/include/vterm.h \
+ libvterm/include/vterm_keycodes.h alloc.h ex_cmds.h spell.h proto.h \
+ globals.h errors.h
+objects/event_core_test.o: auto/osdef.h event_core_test.c event_core.h main.c \
+ vim.h protodef.h auto/config.h feature.h os_unix.h ascii.h keymap.h \
+ termdefs.h macros.h option.h beval.h structs.h regexp.h gui.h \
+ libvterm/include/vterm.h libvterm/include/vterm_keycodes.h alloc.h \
+ ex_cmds.h spell.h proto.h globals.h errors.h
 objects/ex_cmds.o: auto/osdef.h ex_cmds.c vim.h protodef.h auto/config.h feature.h os_unix.h \
  ascii.h keymap.h termdefs.h macros.h option.h beval.h \
  structs.h regexp.h gui.h libvterm/include/vterm.h \
@@ -4451,7 +4496,7 @@ objects/ui.o: auto/osdef.h ui.c vim.h protodef.h auto/config.h feature.h os_unix
  ascii.h keymap.h termdefs.h macros.h option.h beval.h \
  structs.h regexp.h gui.h libvterm/include/vterm.h \
  libvterm/include/vterm_keycodes.h alloc.h ex_cmds.h spell.h proto.h \
- globals.h errors.h
+ globals.h errors.h event_core.h
 objects/undo.o: auto/osdef.h undo.c vim.h protodef.h auto/config.h feature.h os_unix.h \
  ascii.h keymap.h termdefs.h macros.h option.h beval.h \
  structs.h regexp.h gui.h libvterm/include/vterm.h \

@@ -819,6 +819,7 @@ OBJ = \
 	$(OUTDIR)/evalfunc.o \
 	$(OUTDIR)/evalvars.o \
 	$(OUTDIR)/evalwindow.o \
+	$(OUTDIR)/event_core.o \
 	$(OUTDIR)/ex_cmds.o \
 	$(OUTDIR)/ex_cmds2.o \
 	$(OUTDIR)/ex_docmd.o \

@@ -16,6 +16,7 @@
  */
 
 #include "vim.h"
+#include "event_core.h"
 
     void
 ui_write(char_u *s, int len, int console UNUSED)
@@ -275,6 +276,7 @@ inchar_loop(
     int		interrupted = FALSE;
     int		did_call_wait_func = FALSE;
     int		did_start_blocking = FALSE;
+    vim_loop_wait_result_T wait_result;
     long	wait_time;
     long	elapsed_time = 0;
 # ifdef ELAPSED_FUNC
@@ -427,7 +429,9 @@ inchar_loop(
 	// Wait for a character to be typed or another event, such as the winch
 	// signal or an event on the monitored file descriptors.
 	did_call_wait_func = TRUE;
-	if (wait_func(wait_time, &interrupted, FALSE))
+	vim_loop_legacy_wait(vim_loop_monotonic_clock(), wait_func, wait_time,
+					 &interrupted, FALSE, &wait_result);
+	if (wait_result.input_ready)
 	{
 	    // If input was put directly in typeahead buffer bail out here.
 	    if (typebuf_changed(tb_change_cnt))
