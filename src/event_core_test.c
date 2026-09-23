@@ -395,6 +395,247 @@ test_typebuf_invalidation(void)
     typebuf.tb_change_cnt = old_change_count;
 }
 
+#ifdef UNIX
+/*
+ * Deterministic Unix provider tests.  Real pipes give the provider valid
+ * descriptors; a fake clock plus injected syscall functions control time
+ * and interruption without sleeping or signaling.
+ */
+#include "event_unix.h"
+
+typedef struct
+{
+    long		seen[4];
+    int			seen_count;
+    int			fail_errno;
+    int			fail_times;
+    fake_clock_T	*clock;
+    long		clock_advance;
+} mock_syscall_T;
+
+    static int
+mock_select(
+	int nfds UNUSED,
+	void *readfds UNUSED,
+	void *writefds UNUSED,
+	void *exceptfds UNUSED,
+	long timeout_ms,
+	void *data)
+{
+    mock_syscall_T *mock = data;
+
+    if (mock->seen_count < 4)
+	mock->seen[mock->seen_count++] = timeout_ms;
+    if (mock->clock != NULL)
+	mock->clock->now += (vim_msec_T)mock->clock_advance;
+    if (mock->fail_times > 0)
+    {
+	--mock->fail_times;
+	errno = mock->fail_errno;
+	return -1;
+    }
+    return 0;
+}
+
+    static void
+init_unix_pipe(int *read_fd, int *write_fd)
+{
+    int fds[2];
+
+    assert(pipe(fds) == 0);
+    *read_fd = fds[0];
+    *write_fd = fds[1];
+}
+
+    static void
+test_unix_immediate_empty(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    int read_fd, write_fd;
+
+    init_unix_pipe(&read_fd, &write_fd);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    request.deadline = vim_deadline_from_timeout(&clock, 0);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(!result.input_ready);
+    close(read_fd);
+    close(write_fd);
+}
+
+    static void
+test_unix_immediate_ready(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    int read_fd, write_fd;
+    char_u byte_in = (char_u)'x';
+    char_u byte_out = 0;
+
+    init_unix_pipe(&read_fd, &write_fd);
+    assert(write(write_fd, &byte_in, 1) == 1);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    request.deadline = vim_deadline_from_timeout(&clock, 0);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(result.input_ready);
+    assert(read(read_fd, &byte_out, 1) == 1);
+    assert(byte_out == byte_in);
+    close(read_fd);
+    close(write_fd);
+}
+
+    static void
+test_unix_finite_ready(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    int read_fd, write_fd;
+    char_u byte_in = (char_u)'x';
+    char_u byte_out = 0;
+
+    init_unix_pipe(&read_fd, &write_fd);
+    assert(write(write_fd, &byte_in, 1) == 1);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    request.deadline = vim_deadline_from_timeout(&clock, 1000);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(result.input_ready);
+    assert(read(read_fd, &byte_out, 1) == 1);
+    close(read_fd);
+    close(write_fd);
+}
+
+    static void
+test_unix_infinite_ready(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    int read_fd, write_fd;
+    char_u byte_in = (char_u)'x';
+    char_u byte_out = 0;
+
+    init_unix_pipe(&read_fd, &write_fd);
+    assert(write(write_fd, &byte_in, 1) == 1);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    request.deadline = vim_deadline_from_timeout(&clock, -1);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(result.input_ready);
+    assert(read(read_fd, &byte_out, 1) == 1);
+    close(read_fd);
+    close(write_fd);
+}
+
+    static void
+test_unix_eintr_keeps_deadline(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    mock_syscall_T mock;
+    int read_fd, write_fd;
+
+    init_unix_pipe(&read_fd, &write_fd);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    vim_memset(&mock, 0, sizeof(mock));
+    mock.clock = &fake_clock;
+    mock.clock_advance = 20;
+    mock.fail_errno = EINTR;
+    mock.fail_times = 1;
+    unix_state.select_fn = mock_select;
+    unix_state.select_data = &mock;
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    request.deadline = vim_deadline_from_timeout(&clock, 50);
+    assert(request.deadline.at == 1050);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(mock.seen_count == 2);
+    assert(mock.seen[0] == 50);
+    assert(mock.seen[1] == 30);
+    assert(!result.input_ready);
+    close(read_fd);
+    close(write_fd);
+}
+
+    /*
+     * C11 regression: auxiliary-only rounds retry only while the request
+     * owns future time.  Immediate probes once; an expired finite
+     * deadline stops; live finite and infinite retry.  Before the fix the
+     * wait loop retried unboundedly for immediate/expired requests when
+     * an auxiliary source kept consuming rounds.
+     */
+    static void
+test_unix_retry_bounds(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_wait_request_T request;
+
+    request.deadline = vim_deadline_from_timeout(&clock, 0);
+    assert(request.deadline.kind == VIM_DEADLINE_IMMEDIATE);
+    assert(!vim_loop_unix_wait_should_retry(&clock, &request));
+
+    request.deadline = vim_deadline_from_timeout(&clock, 1000);
+    assert(vim_loop_unix_wait_should_retry(&clock, &request));
+    fake_clock.now += 1000;
+    assert(!vim_loop_unix_wait_should_retry(&clock, &request));
+    fake_clock.now += 5000;
+    assert(!vim_loop_unix_wait_should_retry(&clock, &request));
+
+    request.deadline = vim_deadline_from_timeout(&clock, -1);
+    assert(request.deadline.kind == VIM_DEADLINE_INFINITE);
+    assert(vim_loop_unix_wait_should_retry(&clock, &request));
+}
+
+    static void
+test_unix_provider_error(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    mock_syscall_T mock;
+    int read_fd, write_fd;
+
+    init_unix_pipe(&read_fd, &write_fd);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    vim_memset(&mock, 0, sizeof(mock));
+    mock.fail_errno = EINVAL;
+    mock.fail_times = 1;
+    unix_state.select_fn = mock_select;
+    unix_state.select_data = &mock;
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    request.deadline = vim_deadline_from_timeout(&clock, -1);
+    assert(vim_loop_wait(&loop, &request, &result) == FAIL);
+    assert(result.reasons & VIM_LOOP_WAIT_ERROR);
+    assert(result.backend_error == VIM_LOOP_ERROR_PROVIDER);
+    close(read_fd);
+    close(write_fd);
+}
+#endif
+
     int
 main(void)
 {
@@ -408,5 +649,14 @@ main(void)
     test_recursive_wait_rejected();
     test_provider_failure();
     test_typebuf_invalidation();
+#ifdef UNIX
+    test_unix_immediate_empty();
+    test_unix_immediate_ready();
+    test_unix_finite_ready();
+    test_unix_infinite_ready();
+    test_unix_eintr_keeps_deadline();
+    test_unix_provider_error();
+    test_unix_retry_bounds();
+#endif
     return 0;
 }

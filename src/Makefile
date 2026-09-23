@@ -1531,6 +1531,7 @@ BASIC_SRC = \
 	evalvars.c \
 	evalwindow.c \
 	event_core.c \
+	event_unix.c \
 	ex_cmds.c \
 	ex_cmds2.c \
 	ex_docmd.c \
@@ -1727,6 +1728,7 @@ OBJ_COMMON = \
 	objects/evalvars.o \
 	objects/evalwindow.o \
 	objects/event_core.o \
+	objects/event_unix.o \
 	objects/ex_cmds.o \
 	objects/ex_cmds2.o \
 	objects/ex_docmd.o \
@@ -3379,6 +3381,9 @@ objects/evalwindow.o: evalwindow.c
 objects/event_core.o: event_core.c
 	$(CCC) -o $@ event_core.c
 
+objects/event_unix.o: event_unix.c
+	$(CCC) -o $@ event_unix.c
+
 objects/event_core_test.o: event_core_test.c
 	$(CCC) -o $@ event_core_test.c
 
@@ -4077,11 +4082,16 @@ objects/event_core.o: auto/osdef.h event_core.c event_core.h vim.h protodef.h \
  option.h beval.h structs.h regexp.h gui.h libvterm/include/vterm.h \
  libvterm/include/vterm_keycodes.h alloc.h ex_cmds.h spell.h proto.h \
  globals.h errors.h
+objects/event_unix.o: auto/osdef.h event_unix.c event_unix.h vim.h protodef.h \
+ auto/config.h feature.h os_unix.h ascii.h keymap.h termdefs.h macros.h \
+ option.h beval.h structs.h regexp.h gui.h libvterm/include/vterm.h \
+ libvterm/include/vterm_keycodes.h alloc.h ex_cmds.h spell.h proto.h \
+ globals.h errors.h
 objects/event_core_test.o: auto/osdef.h event_core_test.c event_core.h main.c \
  vim.h protodef.h auto/config.h feature.h os_unix.h ascii.h keymap.h \
  termdefs.h macros.h option.h beval.h structs.h regexp.h gui.h \
  libvterm/include/vterm.h libvterm/include/vterm_keycodes.h alloc.h \
- ex_cmds.h spell.h proto.h globals.h errors.h
+ ex_cmds.h spell.h proto.h globals.h errors.h event_unix.h
 objects/ex_cmds.o: auto/osdef.h ex_cmds.c vim.h protodef.h auto/config.h feature.h os_unix.h \
  ascii.h keymap.h termdefs.h macros.h option.h beval.h \
  structs.h regexp.h gui.h libvterm/include/vterm.h \
@@ -4316,7 +4326,7 @@ objects/os_unix.o: auto/osdef.h os_unix.c vim.h protodef.h auto/config.h feature
  ascii.h keymap.h termdefs.h macros.h option.h beval.h \
  structs.h regexp.h gui.h libvterm/include/vterm.h \
  libvterm/include/vterm_keycodes.h alloc.h ex_cmds.h spell.h proto.h \
- globals.h errors.h os_unixx.h
+ globals.h errors.h os_unixx.h event_unix.h
 objects/pathdef.o: auto/osdef.h auto/pathdef.c vim.h protodef.h auto/config.h feature.h \
  os_unix.h ascii.h keymap.h termdefs.h macros.h option.h \
  beval.h structs.h regexp.h gui.h \

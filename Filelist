@@ -77,6 +77,8 @@ SRC_ALL =	\
 		src/event_core.c \
 		src/event_core.h \
 		src/event_core_test.c \
+		src/event_unix.c \
+		src/event_unix.h \
 		src/ex_cmdidxs.h \
 		src/ex_cmds.c \
 		src/ex_cmds.h \

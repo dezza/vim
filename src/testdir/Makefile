@@ -30,6 +30,9 @@ REDIR_TEST_TO_NULL = --cmd 'au SwapExists * let v:swapchoice = "e"' | LC_ALL=C a
 
 default: nongui
 
+test_event_core:
+	cd .. && $(MAKE) run_event_core_test
+
 # The list of tests is common to all systems.
 # This defines SCRIPTS_TINY_OUT, NEW_TESTS and NEW_TESTS_RES.
 include Make_all.mak
