@@ -9,6 +9,7 @@
 
 #define EXTERN
 #include "vim.h"
+#include "event_driver.h"
 
 #ifdef __CYGWIN__
 # include <cygwin/version.h>
@@ -1390,36 +1391,27 @@ may_trigger_deferred_events(void)
 
 
 /*
- * Main loop: Execute Normal mode commands until exiting Vim.
- * Also used to handle commands in the command-line window, until the window
- * is closed.
- * Also used to handle ":visual" command after ":global": execute Normal mode
- * commands, return when entering Ex mode.  "noexmode" is TRUE then.
+ * Persistent editor driver: one bounded top-level turn per call, so a
+ * future external owner (such as a GLib main loop) can schedule Vim
+ * without owning Vim's stack.  Storage stays valid across turns, hence
+ * current_oap always points at live storage while a driver is active.
+ * Recovery (X11 SETJMP) stays with the caller: main_loop() keeps its
+ * frame, and any future external driver must establish its own.
  */
     void
-main_loop(
-    int		cmdwin,	    // TRUE when working in the command-line window
-    int		noexmode)   // TRUE when return on entering Ex mode
+vim_editor_driver_init(vim_editor_driver_T *driver, int cmdwin, int noexmode)
 {
-    oparg_T	oa;		// operator arguments
-    oparg_T	*prev_oap;	// operator arguments
-    volatile int previous_got_int = FALSE;	// "got_int" was TRUE
+    driver->prev_oap = current_oap;
+    current_oap = &driver->oa;
+    driver->previous_got_int = FALSE;
+    driver->cmdwin = cmdwin;
+    driver->noexmode = noexmode;
+    clear_oparg(&driver->oa);
+}
 
-    prev_oap = current_oap;
-    current_oap = &oa;
-
-#if defined(FEAT_X11) && defined(FEAT_XCLIPBOARD)
-    // Setup to catch a terminating error from the X server.  Just ignore
-    // it, restore the state and continue.  This might not always work
-    // properly, but at least we hopefully don't exit unexpectedly when the X
-    // server exits while Vim is running in a console.
-    if (!cmdwin && !noexmode && SETJMP(x_jump_env))
-	x_restore_state();
-#endif
-
-    clear_oparg(&oa);
-    while (!cmdwin || cmdwin_result == 0)
-    {
+    vim_editor_turn_result_T
+vim_editor_driver_turn(vim_editor_driver_T *driver)
+{
 	if (stuff_empty())
 	{
 	    did_check_timestamps = FALSE;
@@ -1444,7 +1436,7 @@ main_loop(
 	// a second time we go back to Ex mode and abort the ":g" command.
 	if (got_int)
 	{
-	    if (noexmode && global_busy && !exmode_active && previous_got_int)
+	    if (driver->noexmode && global_busy && !exmode_active && driver->previous_got_int)
 	    {
 		// Typed two CTRL-C in a row: go back to ex mode as if "Q" was
 		// used and keep "got_int" set, so that it aborts ":g".
@@ -1457,10 +1449,10 @@ main_loop(
 		    (void)vgetc();		// flush all buffers
 		got_int = FALSE;
 	    }
-	    previous_got_int = TRUE;
+	    driver->previous_got_int = TRUE;
 	}
 	else
-	    previous_got_int = FALSE;
+	    driver->previous_got_int = FALSE;
 
 #ifdef FEAT_EVAL
 	// At the toplevel there is no exception handling.  Discard any that
@@ -1631,7 +1623,7 @@ main_loop(
 	 * "may_garbage_collect" is reset in vgetc() which is invoked through
 	 * do_exmode() and normal_cmd().
 	 */
-	may_garbage_collect = (!cmdwin && !noexmode);
+	may_garbage_collect = (!driver->cmdwin && !driver->noexmode);
 #endif
 	/*
 	 * If we're invoked as ex, do a round of ex commands.
@@ -1639,15 +1631,15 @@ main_loop(
 	 */
 	if (exmode_active)
 	{
-	    if (noexmode)   // End of ":global/path/visual" commands
-		goto theend;
+	    if (driver->noexmode)   // End of ":global/path/visual" commands
+		return VIM_EDITOR_DONE;
 	    do_exmode(exmode_active == EXMODE_VIM);
 	}
 	else
 	{
 #ifdef FEAT_TERMINAL
 	    if (term_use_loop()
-		    && oa.op_type == OP_NOP && oa.regname == NUL
+		    && driver->oa.op_type == OP_NOP && driver->oa.regname == NUL
 		    && !VIsual_active
 		    && !skip_term_loop)
 	    {
@@ -1655,7 +1647,7 @@ main_loop(
 		// in Normal mode.  With FAIL we first need to position the
 		// cursor and the screen needs to be redrawn.
 		if (terminal_loop(TRUE) == OK)
-		    normal_cmd(&oa, TRUE);
+		    normal_cmd(&driver->oa, TRUE);
 	    }
 	    else
 #endif
@@ -1663,13 +1655,50 @@ main_loop(
 #ifdef FEAT_TERMINAL
 		skip_term_loop = FALSE;
 #endif
-		normal_cmd(&oa, TRUE);
+		normal_cmd(&driver->oa, TRUE);
 	    }
 	}
-    }
+    return VIM_EDITOR_CONTINUE;
+}
 
-theend:
-    current_oap = prev_oap;
+    void
+vim_editor_driver_destroy(vim_editor_driver_T *driver)
+{
+    current_oap = driver->prev_oap;
+}
+
+/*
+ * Main loop: Execute Normal mode commands until exiting Vim.
+ * Also used to handle commands in the command-line window, until the window
+ * is closed.
+ * Also used to handle ":visual" command after ":global": execute Normal mode
+ * commands, return when entering Ex mode.  "noexmode" is TRUE then.
+ *
+ * Implemented as repeated bounded editor turns (see above) so the same
+ * iteration stays available to future external drivers.
+ */
+    void
+main_loop(
+    int		cmdwin,	    // TRUE when working in the command-line window
+    int		noexmode)   // TRUE when return on entering Ex mode
+{
+    vim_editor_driver_T driver;
+
+#if defined(FEAT_X11) && defined(FEAT_XCLIPBOARD)
+    // Setup to catch a terminating error from the X server.  Just ignore
+    // it, restore the state and continue.  This might not always work
+    // properly, but at least we hopefully don't exit unexpectedly when the X
+    // server exits while Vim is running in a console.
+    if (!cmdwin && !noexmode && SETJMP(x_jump_env))
+	x_restore_state();
+#endif
+    vim_editor_driver_init(&driver, cmdwin, noexmode);
+    while ((!driver.cmdwin || cmdwin_result == 0)
+	    && vim_editor_driver_turn(&driver) == VIM_EDITOR_CONTINUE)
+    {
+	// All work happens in vim_editor_driver_turn().
+    }
+    vim_editor_driver_destroy(&driver);
 }
 
 
