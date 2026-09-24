@@ -634,6 +634,166 @@ test_unix_provider_error(void)
     close(read_fd);
     close(write_fd);
 }
+    static void
+test_unix_wakeup_lifecycle(void)
+{
+    vim_loop_unix_wakeup_T wakeup = VIM_LOOP_UNIX_WAKEUP_INIT;
+    int backend_error = 0;
+    int flags;
+
+    assert(wakeup.read_fd < 0 && wakeup.write_fd < 0);
+    vim_loop_unix_wakeup_destroy(&wakeup);
+    assert(wakeup.read_fd < 0 && wakeup.write_fd < 0);
+    assert(vim_loop_unix_wakeup_init(&wakeup, &backend_error) == OK);
+    assert(backend_error == 0);
+    assert(wakeup.read_fd >= 0 && wakeup.write_fd >= 0);
+    assert(wakeup.read_fd != wakeup.write_fd);
+    assert(wakeup.wakeup.wake == vim_loop_unix_wakeup_signal);
+    assert(wakeup.wakeup.data == &wakeup);
+    flags = fcntl(wakeup.read_fd, F_GETFL, 0);
+    assert(flags >= 0 && (flags & O_NONBLOCK) != 0);
+    flags = fcntl(wakeup.write_fd, F_GETFL, 0);
+    assert(flags >= 0 && (flags & O_NONBLOCK) != 0);
+#ifdef HAVE_FD_CLOEXEC
+    flags = fcntl(wakeup.read_fd, F_GETFD, 0);
+    assert(flags >= 0 && (flags & FD_CLOEXEC) != 0);
+    flags = fcntl(wakeup.write_fd, F_GETFD, 0);
+    assert(flags >= 0 && (flags & FD_CLOEXEC) != 0);
+#endif
+    assert(vim_loop_unix_wakeup_read_fd(&wakeup) == wakeup.read_fd);
+    vim_loop_unix_wakeup_destroy(&wakeup);
+    assert(wakeup.read_fd < 0 && wakeup.write_fd < 0);
+    assert(vim_loop_wakeup(&wakeup.wakeup, &backend_error) == FAIL);
+    assert(backend_error == VIM_LOOP_ERROR_PROVIDER);
+}
+
+    static void
+test_unix_wakeup_signal_before_wait(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_unix_wakeup_T wakeup = VIM_LOOP_UNIX_WAKEUP_INIT;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    int backend_error = 0;
+    int read_fd, write_fd;
+
+    assert(vim_loop_unix_wakeup_init(&wakeup, &backend_error) == OK);
+    init_unix_pipe(&read_fd, &write_fd);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    unix_state.wakeup = &wakeup;
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    assert(vim_loop_wakeup(&wakeup.wakeup, &backend_error) == OK);
+    request.deadline = vim_deadline_from_timeout(&clock, 5000);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(!result.input_ready);
+    assert(result.reasons & VIM_LOOP_WAIT_INTERRUPTED);
+    close(read_fd);
+    close(write_fd);
+    vim_loop_unix_wakeup_destroy(&wakeup);
+}
+
+    static void
+test_unix_wakeup_with_input(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_unix_wakeup_T wakeup = VIM_LOOP_UNIX_WAKEUP_INIT;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    int backend_error = 0;
+    int read_fd, write_fd;
+    char_u byte_in = (char_u)'x';
+    char_u byte_out = 0;
+
+    assert(vim_loop_unix_wakeup_init(&wakeup, &backend_error) == OK);
+    init_unix_pipe(&read_fd, &write_fd);
+    assert(write(write_fd, &byte_in, 1) == 1);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    unix_state.wakeup = &wakeup;
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    assert(vim_loop_wakeup(&wakeup.wakeup, &backend_error) == OK);
+    request.deadline = vim_deadline_from_timeout(&clock, 5000);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(result.input_ready);
+    assert(result.reasons & VIM_LOOP_WAIT_INTERRUPTED);
+    assert(read(read_fd, &byte_out, 1) == 1);
+    assert(byte_out == byte_in);
+    request.deadline = vim_deadline_from_timeout(&clock, 0);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(!result.input_ready);
+    assert((result.reasons & VIM_LOOP_WAIT_INTERRUPTED) == 0);
+    close(read_fd);
+    close(write_fd);
+    vim_loop_unix_wakeup_destroy(&wakeup);
+}
+
+    static void
+test_unix_wakeup_drained(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_unix_wakeup_T wakeup = VIM_LOOP_UNIX_WAKEUP_INIT;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    int backend_error = 0;
+    int read_fd, write_fd;
+
+    assert(vim_loop_unix_wakeup_init(&wakeup, &backend_error) == OK);
+    init_unix_pipe(&read_fd, &write_fd);
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    unix_state.wakeup = &wakeup;
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    assert(vim_loop_wakeup(&wakeup.wakeup, &backend_error) == OK);
+    request.deadline = vim_deadline_from_timeout(&clock, 5000);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(result.reasons & VIM_LOOP_WAIT_INTERRUPTED);
+    request.deadline = vim_deadline_from_timeout(&clock, 0);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(!result.input_ready);
+    assert((result.reasons & VIM_LOOP_WAIT_INTERRUPTED) == 0);
+    close(read_fd);
+    close(write_fd);
+    vim_loop_unix_wakeup_destroy(&wakeup);
+}
+
+    static void
+test_unix_wakeup_pipe_full(void)
+{
+    vim_loop_unix_wakeup_T wakeup = VIM_LOOP_UNIX_WAKEUP_INIT;
+    int backend_error = 0;
+    int i;
+
+    assert(vim_loop_unix_wakeup_init(&wakeup, &backend_error) == OK);
+    for (i = 0; i < 256; ++i)
+    {
+	char_u chunk[4096];
+
+	vim_memset(chunk, 'x', sizeof(chunk));
+	if (write(wakeup.write_fd, chunk, sizeof(chunk)) <= 0)
+	    break;
+    }
+    assert(vim_loop_wakeup(&wakeup.wakeup, &backend_error) == OK);
+    assert(backend_error == 0);
+    vim_loop_unix_wakeup_drain(&wakeup);
+    assert(vim_loop_wakeup(&wakeup.wakeup, &backend_error) == OK);
+    vim_loop_unix_wakeup_destroy(&wakeup);
+}
+
+    static void
+test_unix_wakeup_null_normalized(void)
+{
+    int backend_error = 0;
+
+    assert(vim_loop_wakeup(NULL, &backend_error) == FAIL);
+    assert(backend_error == VIM_LOOP_ERROR_PROVIDER);
+}
 #endif
 
     int
@@ -657,6 +817,12 @@ main(void)
     test_unix_eintr_keeps_deadline();
     test_unix_provider_error();
     test_unix_retry_bounds();
+    test_unix_wakeup_lifecycle();
+    test_unix_wakeup_signal_before_wait();
+    test_unix_wakeup_with_input();
+    test_unix_wakeup_drained();
+    test_unix_wakeup_pipe_full();
+    test_unix_wakeup_null_normalized();
 #endif
     return 0;
 }

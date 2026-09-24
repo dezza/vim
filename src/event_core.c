@@ -173,6 +173,25 @@ vim_loop_wait(
     return status;
 }
 
+    int
+vim_loop_wakeup(const vim_loop_wakeup_T *wakeup, int *backend_error)
+{
+    int status;
+
+    if (backend_error != NULL)
+	*backend_error = 0;
+    if (wakeup == NULL || wakeup->wake == NULL)
+    {
+	if (backend_error != NULL)
+	    *backend_error = VIM_LOOP_ERROR_PROVIDER;
+	return FAIL;
+    }
+    status = wakeup->wake(wakeup->data, backend_error);
+    if (status == FAIL && backend_error != NULL && *backend_error == 0)
+	*backend_error = VIM_LOOP_ERROR_PROVIDER;
+    return status;
+}
+
 /*
  * Wrap a current callback-capable input wait without claiming conformance.
  * The old timeout is passed through unchanged to preserve backend policy.

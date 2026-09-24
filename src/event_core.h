@@ -101,6 +101,21 @@ int vim_loop_wait(vim_loop_T *loop, const vim_loop_wait_request_T *request,
 					vim_loop_wait_result_T *result);
 
 /*
+ * Minimal wake contract for PR03: a wake only asks an in-progress or future
+ * wait to return so the caller re-examines already-published Vim state.
+ * It runs nothing and delivers no event.  A backend reports FAIL with
+ * backend_error 0 only when it cannot say more; that normalizes to
+ * PROVIDER here so every failure carries a reason.
+ */
+typedef struct
+{
+    int	(*wake)(void *data, int *backend_error);
+    void	*data;
+} vim_loop_wakeup_T;
+
+int vim_loop_wakeup(const vim_loop_wakeup_T *wakeup, int *backend_error);
+
+/*
  * Compatibility only: wait_func may invoke backend and Vim callbacks, recurse,
  * and mutate editor state.  It does not mutate event-core state.
  */

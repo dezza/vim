@@ -87,6 +87,7 @@ vim_loop_unix_provider_init(
     state->provider.data = state;
     state->clock = clock;
     state->input_fd = input_fd;
+    state->wakeup = NULL;
     state->poll_fn = NULL;
     state->poll_data = NULL;
     state->select_fn = NULL;
@@ -109,7 +110,8 @@ unix_poll_round(
 	vim_loop_unix_provider_T *state,
 	long timeout_ms,
 	int *input_ready,
-	int *other_ready)
+	int *other_ready,
+	int *wake_fired)
 {
     struct pollfd fds[UNIX_POLL_EXTRA + 3 * MAX_OPEN_CHANNELS + 2 * MAX_CLIENT_CHANNELS];
     int nfd = 0;
@@ -129,6 +131,7 @@ unix_poll_round(
 #ifdef USE_XSMP
     int xsmp_idx = -1;
 #endif
+    int wake_idx = -1;
 #ifdef FEAT_MZSCHEME
     int mzquantum_used = FALSE;
 #endif
@@ -148,6 +151,13 @@ unix_poll_round(
     fds[0].fd = state->input_fd;
     fds[0].events = POLLIN;
     nfd = 1;
+    if (state->wakeup != NULL && state->wakeup->read_fd >= 0)
+    {
+	wake_idx = nfd;
+	fds[nfd].fd = state->wakeup->read_fd;
+	fds[nfd].events = POLLIN;
+	nfd++;
+    }
 
 #ifdef FEAT_WAYLAND
     {
@@ -249,6 +259,12 @@ unix_poll_round(
     if (ret >= 0)
 	channel_poll_check(ret, fds);
 #endif
+    if (wake_idx >= 0 && (fds[wake_idx].revents & POLLIN))
+    {
+	vim_loop_unix_wakeup_drain(state->wakeup);
+	*wake_fired = TRUE;
+	--ret;
+    }
     return 0;
 }
 #endif
@@ -263,7 +279,8 @@ unix_select_round(
 	vim_loop_unix_provider_T *state,
 	long timeout_ms,
 	int *input_ready,
-	int *other_ready)
+	int *other_ready,
+	int *wake_fired)
 {
     static fd_set rfds, wfds, efds;
     struct timeval tv;
@@ -273,6 +290,7 @@ unix_select_round(
 #ifdef FEAT_WAYLAND
     int wayland_fd = -1;
 #endif
+    int wake_fd = -1;
     vim_loop_unix_select_fn_T select_fn =
 			state->select_fn != NULL ? state->select_fn : real_unix_select;
     void *fn_data = state->select_fn != NULL ? state->select_data : NULL;
@@ -312,6 +330,14 @@ unix_select_round(
     FD_SET(state->input_fd, &efds);
 #endif
     maxfd = state->input_fd;
+    if (state->wakeup != NULL)
+	wake_fd = vim_loop_unix_wakeup_read_fd(state->wakeup);
+    if (wake_fd >= 0)
+    {
+	FD_SET(wake_fd, &rfds);
+	if (maxfd < wake_fd)
+	    maxfd = wake_fd;
+    }
 
 #ifdef FEAT_WAYLAND
     if ((wayland_fd = wayland_prepare_read()) >= 0)
@@ -437,6 +463,12 @@ unix_select_round(
     if (ret >= 0)
 	(void)channel_select_check(ret, &rfds, &wfds);
 #endif
+    if (wake_fd >= 0 && ret > 0 && FD_ISSET(wake_fd, &rfds))
+    {
+	vim_loop_unix_wakeup_drain(state->wakeup);
+	*wake_fired = TRUE;
+	--ret;
+    }
     return 0;
 }
 #endif
@@ -479,6 +511,7 @@ vim_loop_unix_wait(
     vim_loop_unix_provider_T *state = data;
     int input_ready = FALSE;
     int other_ready = FALSE;
+    int wake_fired = FALSE;
     int round;
 
     result->input_ready = FALSE;
@@ -495,9 +528,11 @@ vim_loop_unix_wait(
 	long timeout_ms = unix_request_timeout_ms(state->clock, request);
 
 #ifdef HAVE_SELECT
-	round = unix_select_round(state, timeout_ms, &input_ready, &other_ready);
+	round = unix_select_round(state, timeout_ms, &input_ready,
+					&other_ready, &wake_fired);
 #else
-	round = unix_poll_round(state, timeout_ms, &input_ready, &other_ready);
+	round = unix_poll_round(state, timeout_ms, &input_ready,
+					&other_ready, &wake_fired);
 #endif
 	if (round < 0)
 	{
@@ -534,9 +569,139 @@ vim_loop_unix_wait(
 #ifdef UNIX_MAY_RECURSE
     unix_wait_busy = FALSE;
 #endif
+    /* Explicit result construction, not last-writer-wins: a consumed wake
+     * obliges the caller to reconsider published state even when ordinary
+     * input is also available, so INTERRUPTED is preserved independently
+     * of input_ready.  The two facts are orthogonal and the result model
+     * carries both. */
     result->input_ready = input_ready;
-    if (!input_ready && other_ready)
+    if (wake_fired || (!input_ready && other_ready))
 	result->reasons = VIM_LOOP_WAIT_INTERRUPTED;
     return OK;
 }
 #endif
+/*
+ * Wakeup lifecycle.  The pipe is the durability: bytes persist until
+ * drained, so a signal can never slip between publishing state and the
+ * next wait.  Nonblocking ends keep signal and drain from ever sleeping;
+ * close-on-exec keeps the descriptors out of child processes.
+ */
+    int
+vim_loop_unix_wakeup_init(vim_loop_unix_wakeup_T *state, int *backend_error)
+{
+    int fds[2];
+
+    if (backend_error != NULL)
+	*backend_error = 0;
+    state->wakeup.wake = vim_loop_unix_wakeup_signal;
+    state->wakeup.data = state;
+    state->read_fd = -1;
+    state->write_fd = -1;
+    if (pipe(fds) != 0)
+    {
+	if (backend_error != NULL)
+	    *backend_error = VIM_LOOP_ERROR_PROVIDER;
+	return FAIL;
+    }
+    state->read_fd = fds[0];
+    state->write_fd = fds[1];
+    if (fcntl(state->read_fd, F_SETFL, O_NONBLOCK) != 0
+	    || fcntl(state->write_fd, F_SETFL, O_NONBLOCK) != 0)
+    {
+	vim_loop_unix_wakeup_destroy(state);
+	if (backend_error != NULL)
+	    *backend_error = VIM_LOOP_ERROR_PROVIDER;
+	return FAIL;
+    }
+#ifdef HAVE_FD_CLOEXEC
+    {
+	int flags = fcntl(state->read_fd, F_GETFD, 0);
+
+	if (flags >= 0)
+	    (void)fcntl(state->read_fd, F_SETFD, flags | FD_CLOEXEC);
+	flags = fcntl(state->write_fd, F_GETFD, 0);
+	if (flags >= 0)
+	    (void)fcntl(state->write_fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+#endif
+    return OK;
+}
+
+    void
+vim_loop_unix_wakeup_destroy(vim_loop_unix_wakeup_T *state)
+{
+    if (state->read_fd >= 0)
+    {
+	close(state->read_fd);
+	state->read_fd = -1;
+    }
+    if (state->write_fd >= 0)
+    {
+	close(state->write_fd);
+	state->write_fd = -1;
+    }
+}
+
+    int
+vim_loop_unix_wakeup_signal(void *data, int *backend_error)
+{
+    vim_loop_unix_wakeup_T *state = data;
+    char_u byte_in = (char_u)'x';
+
+    if (state == NULL || state->write_fd < 0)
+    {
+	if (backend_error != NULL)
+	    *backend_error = VIM_LOOP_ERROR_PROVIDER;
+	return FAIL;
+    }
+    if (write(state->write_fd, &byte_in, 1) == 1)
+	return OK;
+    if (errno == EAGAIN)
+	/* The pipe already holds an unread wake: still woken. */
+	return OK;
+#ifdef EWOULDBLOCK
+    if (errno == EWOULDBLOCK)
+	/* Same as EAGAIN on systems that distinguish them. */
+	return OK;
+#endif
+    if (backend_error != NULL)
+	*backend_error = VIM_LOOP_ERROR_PROVIDER;
+    return FAIL;
+}
+
+    int
+vim_loop_unix_wakeup_read_fd(const vim_loop_unix_wakeup_T *state)
+{
+    return state->read_fd;
+}
+
+    void
+vim_loop_unix_wakeup_drain(vim_loop_unix_wakeup_T *state)
+{
+    char_u buf[64];
+    int i;
+
+    if (state->read_fd < 0)
+	return;
+    for (i = 0; i < 64; ++i)
+    {
+	if (read(state->read_fd, buf, sizeof(buf)) <= 0)
+	    break;
+    }
+}
+
+    vim_loop_unix_wakeup_T *
+vim_loop_unix_default_wakeup(void)
+{
+    static vim_loop_unix_wakeup_T wakeup = VIM_LOOP_UNIX_WAKEUP_INIT;
+    static int wakeup_inited = FALSE;
+    int backend_error = 0;
+
+    if (!wakeup_inited)
+    {
+	if (vim_loop_unix_wakeup_init(&wakeup, &backend_error) != OK)
+	    return NULL;
+	wakeup_inited = TRUE;
+    }
+    return &wakeup;
+}

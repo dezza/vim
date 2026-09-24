@@ -6830,6 +6830,7 @@ RealWaitForChar(int fd, long msec, int *check_for_gpm UNUSED, int *interrupted)
 	*check_for_gpm = FALSE;
 
     vim_loop_unix_provider_init(&state, vim_loop_monotonic_clock(), fd);
+    state.wakeup = vim_loop_unix_default_wakeup();
     vim_loop_init(&loop, state.clock, &state.provider);
     request.deadline = vim_deadline_from_timeout(state.clock, msec);
     (void)vim_loop_wait(&loop, &request, &result);

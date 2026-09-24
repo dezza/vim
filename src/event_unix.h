@@ -43,11 +43,30 @@ typedef int (*vim_loop_unix_select_fn_T)(
 	int nfds, void *readfds, void *writefds, void *exceptfds,
 	long timeout_ms, void *data);
 
+/* Empty initializer: no descriptors owned.  Safe to destroy. */
+#define VIM_LOOP_UNIX_WAKEUP_INIT { { NULL, NULL }, -1, -1 }
+
+/*
+ * Durable Unix wakeup: a self-pipe whose read end joins the backend fd
+ * set.  Signaling appends a byte; the backend drains on observation, so
+ * a wake can neither block the producer (full pipe still reads ready)
+ * nor get lost (bytes persist until drained).  Both ends are nonblocking
+ * and close-on-exec.  Weak semantics only: a wake means reconsider Vim
+ * state, never run anything.  Publish state before signaling, never after.
+ */
+typedef struct
+{
+    vim_loop_wakeup_T	wakeup;
+    int			read_fd;
+    int			write_fd;
+} vim_loop_unix_wakeup_T;
+
 typedef struct
 {
     vim_loop_wait_provider_T provider;
     const vim_loop_clock_T	*clock;
     int			input_fd;
+    vim_loop_unix_wakeup_T	*wakeup;
     vim_loop_unix_poll_fn_T poll_fn;
     void			*poll_data;
     vim_loop_unix_select_fn_T select_fn;
@@ -92,5 +111,28 @@ int vim_unix_gpm_process(void);
 void vim_unix_handle_eintr_signals(void);
 void vim_unix_gpm_close(void);
 int vim_unix_xterm_fd(void);
+
+/*
+ * Create the pipe.  The generic wake entry is installed so the instance
+ * also serves vim_loop_wakeup().  Returns FAIL with PROVIDER when the
+ * pipe or its flags cannot be established.
+ */
+int vim_loop_unix_wakeup_init(
+	vim_loop_unix_wakeup_T *state, int *backend_error);
+/* Close owned descriptors; safe on VIM_LOOP_UNIX_WAKEUP_INIT. */
+void vim_loop_unix_wakeup_destroy(vim_loop_unix_wakeup_T *state);
+/* Append one wake byte.  A full pipe already reads ready: still OK. */
+int vim_loop_unix_wakeup_signal(void *data, int *backend_error);
+/* Read end to watch, or -1 when closed. */
+int vim_loop_unix_wakeup_read_fd(const vim_loop_unix_wakeup_T *state);
+/* Discard pending wake bytes; used by the backend after observing one. */
+void vim_loop_unix_wakeup_drain(vim_loop_unix_wakeup_T *state);
+/*
+ * Process-wide default instance for the RealWaitForChar() path.  Created
+ * on first use; NULL when the pipe cannot be established (waits then run
+ * exactly as before, just not wakeable).  Not for concurrent use.
+ */
+vim_loop_unix_wakeup_T *vim_loop_unix_default_wakeup(void);
+
 
 #endif
