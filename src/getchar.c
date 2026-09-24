@@ -13,6 +13,7 @@
  */
 
 #include "vim.h"
+#include "event_input.h"
 
 /*
  * These buffers are used for storing:
@@ -3922,20 +3923,14 @@ vgetorpeek(int advance)
 		    // fully matched while longer mappings timed out.
 		    timedout = FALSE;
 
-		if (advance)
 		{
-		    if (typebuf.tb_len == 0
-			    || !(p_timeout
-				 || (p_ttimeout && keylen == KEYLEN_PART_KEY)))
-			// blocking wait
-			wait_time = -1L;
-		    else if (keylen == KEYLEN_PART_KEY && p_ttm >= 0)
-			wait_time = p_ttm;
-		    else
-			wait_time = p_tm;
+		    vim_input_wait_T input_wait;
+
+		    vim_input_describe_wait(vim_loop_monotonic_clock(),
+					    advance, typebuf.tb_len > 0, keylen,
+					    &input_wait);
+		    wait_time = input_wait.wait_ms;
 		}
-		else
-		    wait_time = 0;
 
 		wait_tb_len = typebuf.tb_len;
 		c = inchar(typebuf.tb_buf + typebuf.tb_off + typebuf.tb_len,

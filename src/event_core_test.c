@@ -18,6 +18,7 @@
 #define NO_VIM_MAIN
 #include "main.c"
 #include "event_core.h"
+#include "event_input.h"
 
 #define FAKE_STEP_COUNT 8
 
@@ -847,6 +848,51 @@ test_channel_dispatch_location(void)
 #endif
 #endif
 
+    static void
+test_input_wait_deadlines(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_input_wait_T described;
+    int save_timeout = p_timeout;
+    int save_ttimeout = p_ttimeout;
+    long save_tm = p_tm;
+    long save_ttm = p_ttm;
+
+    p_timeout = FALSE;
+    p_ttimeout = FALSE;
+    p_tm = 1000;
+    p_ttm = 100;
+    vim_input_describe_wait(&clock, FALSE, FALSE, 0, &described);
+    assert(described.deadline.kind == VIM_DEADLINE_IMMEDIATE);
+    assert(described.wait_ms == 0);
+    vim_input_describe_wait(&clock, TRUE, FALSE, 0, &described);
+    assert(described.deadline.kind == VIM_DEADLINE_INFINITE);
+    assert(described.wait_ms == -1L);
+    vim_input_describe_wait(&clock, TRUE, TRUE, 0, &described);
+    assert(described.deadline.kind == VIM_DEADLINE_INFINITE);
+    p_timeout = TRUE;
+    vim_input_describe_wait(&clock, TRUE, TRUE, 0, &described);
+    assert(described.deadline.kind == VIM_DEADLINE_ABSOLUTE);
+    assert(described.deadline.at == 2000);
+    assert(described.wait_ms == 1000);
+    p_timeout = FALSE;
+    p_ttimeout = TRUE;
+    vim_input_describe_wait(&clock, TRUE, TRUE, KEYLEN_PART_KEY, &described);
+    assert(described.deadline.kind == VIM_DEADLINE_ABSOLUTE);
+    assert(described.deadline.at == 1100);
+    assert(described.wait_ms == 100);
+    p_ttm = -1;
+    vim_input_describe_wait(&clock, TRUE, TRUE, KEYLEN_PART_KEY, &described);
+    assert(described.deadline.kind == VIM_DEADLINE_ABSOLUTE);
+    assert(described.deadline.at == 2000);
+    assert(described.wait_ms == 1000);
+    p_timeout = save_timeout;
+    p_ttimeout = save_ttimeout;
+    p_tm = save_tm;
+    p_ttm = save_ttm;
+}
+
     int
 main(void)
 {
@@ -860,6 +906,7 @@ main(void)
     test_recursive_wait_rejected();
     test_provider_failure();
     test_typebuf_invalidation();
+    test_input_wait_deadlines();
 #ifdef UNIX
     test_unix_immediate_empty();
     test_unix_immediate_ready();
