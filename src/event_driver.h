@@ -14,7 +14,10 @@
  * a GLib main loop) can schedule Vim without owning Vim's stack.  The
  * storage stays valid across turns; current_oap always points at live
  * storage while a driver is active.  Abnormal control flow recovery
- * (X11 SETJMP) stays with the caller.
+ * (X11 SETJMP) stays with the caller.  With allow_blocking FALSE the
+ * turn reports VIM_EDITOR_NEED_INPUT instead of entering dispatch that
+ * would block on missing input; deeper synchronous input waits inside
+ * commands remain documented islands, not resumable continuations.
  */
 
 #ifndef VIM_EVENT_DRIVER_H
@@ -23,6 +26,7 @@
 typedef enum
 {
     VIM_EDITOR_CONTINUE,
+    VIM_EDITOR_NEED_INPUT,
     VIM_EDITOR_DONE
 } vim_editor_turn_result_T;
 
@@ -32,6 +36,7 @@ typedef struct
     oparg_T	*prev_oap;
     volatile int previous_got_int;
     int		cmdwin;
+    int		allow_blocking;
     int		noexmode;
 } vim_editor_driver_T;
 

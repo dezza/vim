@@ -1404,6 +1404,7 @@ vim_editor_driver_init(vim_editor_driver_T *driver, int cmdwin, int noexmode)
     driver->prev_oap = current_oap;
     current_oap = &driver->oa;
     driver->previous_got_int = FALSE;
+    driver->allow_blocking = TRUE;
     driver->cmdwin = cmdwin;
     driver->noexmode = noexmode;
     clear_oparg(&driver->oa);
@@ -1629,6 +1630,17 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 	 * If we're invoked as ex, do a round of ex commands.
 	 * Otherwise, get and execute a normal mode command.
 	 */
+	/*
+	 * External-driver input boundary: with clearly no input available,
+	 * report NEED_INPUT instead of entering dispatch that would block.
+	 * Compatibility mode (allow_blocking) keeps the historical
+	 * synchronous wait.  Deeper waits inside normal_cmd(), do_exmode(),
+	 * insert/command-line/prompts/terminal remain documented islands.
+	 */
+	if (!driver->allow_blocking && typebuf.tb_len == 0
+			&& stuff_empty() && !input_available())
+	    return VIM_EDITOR_NEED_INPUT;
+
 	if (exmode_active)
 	{
 	    if (driver->noexmode)   // End of ":global/path/visual" commands
