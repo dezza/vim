@@ -2656,6 +2656,11 @@ parse_queued_messages(void)
 	socketserver_parse_messages();
 # endif
 # ifdef FEAT_JOB_CHANNEL
+	// Service channels that became ready.  The Unix wait backend only
+	// reports their readiness; the actual I/O and callbacks run here,
+	// where invoking Vimscript is safe.  Zero-timeout: never blocks.
+	channel_service_ready();
+
 	// Write any buffer lines still to be written.
 	channel_write_any_lines();
 

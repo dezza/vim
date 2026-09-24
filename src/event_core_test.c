@@ -794,6 +794,57 @@ test_unix_wakeup_null_normalized(void)
     assert(vim_loop_wakeup(NULL, &backend_error) == FAIL);
     assert(backend_error == VIM_LOOP_ERROR_PROVIDER);
 }
+
+#endif
+
+#ifdef FEAT_JOB_CHANNEL
+    static void
+test_channel_service_ready_noop(void)
+{
+    /* No channels are open here: must return promptly without blocking.
+     * Zero-timeout servicing is structural; a hang would fail the run. */
+    channel_service_ready();
+}
+#if defined(UNIX) && defined(FEAT_JOB_CHANNEL)
+    static void
+test_channel_dispatch_location(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_loop_unix_provider_T unix_state;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
+    channel_T *channel;
+    int fds[2];
+    int read_fd, write_fd;
+
+    init_unix_pipe(&read_fd, &write_fd);
+    assert(pipe(fds) == 0);
+    assert(write(fds[1], "x\n", 2) == 2);
+    channel = add_channel();
+    assert(channel != NULL);
+    channel->ch_part[PART_SOCK].ch_fd = fds[0];
+    vim_loop_unix_provider_init(&unix_state, &clock, read_fd);
+    vim_loop_init(&loop, &clock, &unix_state.provider);
+    request.deadline = vim_deadline_from_timeout(&clock, 1000);
+    assert(vim_loop_wait(&loop, &request, &result) == OK);
+    assert(!result.input_ready);
+    assert(result.reasons & VIM_LOOP_WAIT_INTERRUPTED);
+    assert(!channel_any_readahead());
+    channel_service_ready();
+    assert(channel_any_readahead());
+    channel_service_ready();
+    assert(channel_any_readahead());
+    /* ch_close_part() closes the descriptor; the channel struct itself is
+     * left for process teardown, as the deferred free pass never runs in
+     * this unit binary. */
+    ch_close_part(channel, PART_SOCK);
+    close(fds[1]);
+    close(read_fd);
+    close(write_fd);
+}
+#endif
 #endif
 
     int
@@ -823,6 +874,10 @@ main(void)
     test_unix_wakeup_drained();
     test_unix_wakeup_pipe_full();
     test_unix_wakeup_null_normalized();
+#endif
+#ifdef FEAT_JOB_CHANNEL
+    test_channel_service_ready_noop();
+    test_channel_dispatch_location();
 #endif
     return 0;
 }

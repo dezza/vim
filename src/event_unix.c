@@ -256,8 +256,8 @@ unix_poll_round(
     }
 #endif
 #ifdef FEAT_JOB_CHANNEL
-    if (ret >= 0)
-	channel_poll_check(ret, fds);
+    /* Channel readiness is only reported (see other_ready); servicing
+     * runs at parse_queued_messages() so no callback executes here. */
 #endif
     if (wake_idx >= 0 && (fds[wake_idx].revents & POLLIN))
     {
@@ -460,8 +460,7 @@ unix_select_round(
     }
 #endif
 #ifdef FEAT_JOB_CHANNEL
-    if (ret >= 0)
-	(void)channel_select_check(ret, &rfds, &wfds);
+    /* Same as poll round: report readiness, service it at the safe point. */
 #endif
     if (wake_fd >= 0 && ret > 0 && FD_ISSET(wake_fd, &rfds))
     {
