@@ -23,10 +23,13 @@
 #ifndef VIM_EVENT_DRIVER_H
 # define VIM_EVENT_DRIVER_H
 
+# include "event_core.h"
+
 typedef enum
 {
     VIM_EDITOR_CONTINUE,
     VIM_EDITOR_NEED_INPUT,
+    VIM_EDITOR_WAIT,
     VIM_EDITOR_DONE
 } vim_editor_turn_result_T;
 
@@ -38,6 +41,11 @@ typedef struct
     int		cmdwin;
     int		allow_blocking;
     int		noexmode;
+    /* Set by the driver to resume a suspended Normal input continuation
+     * on the next turn; consumed by that turn.  EXPERIMENTAL. */
+    int		resuming;
+    /* Valid only when the last turn returned VIM_EDITOR_WAIT. */
+    vim_deadline_T	wait_deadline;
 } vim_editor_driver_T;
 
 void vim_editor_driver_init(vim_editor_driver_T *driver,

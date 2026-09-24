@@ -45,3 +45,100 @@ vim_input_describe_wait(const vim_loop_clock_T *clock, int advance,
 	result->wait_ms = p_tm;
     }
 }
+
+vim_input_request_T vim_cur_input_request = {VIM_INPUT_REQUEST_IDLE};
+
+static int input_yield_allowed = FALSE;
+static int input_resume_armed = FALSE;
+static int input_yield_armed = FALSE;
+
+    void
+vim_input_set_yield_allowed(int allowed)
+{
+    input_yield_allowed = allowed != 0;
+}
+
+    int
+vim_input_yield_allowed(void)
+{
+    return input_yield_allowed;
+}
+
+    void
+vim_input_arm_resume(void)
+{
+    input_resume_armed = TRUE;
+}
+
+    int
+vim_input_take_resume(void)
+{
+    int armed = input_resume_armed;
+
+    input_resume_armed = FALSE;
+    return armed;
+}
+
+    void
+vim_input_arm_yield(void)
+{
+    input_yield_armed = TRUE;
+}
+
+    int
+vim_input_take_yield_arm(void)
+{
+    int armed = input_yield_armed;
+
+    input_yield_armed = FALSE;
+    return armed;
+}
+
+    int
+vim_input_yield_arm_pending(void)
+{
+    return input_yield_armed;
+}
+
+    void
+vim_input_request_clear(vim_input_request_T *request)
+{
+    request->phase = VIM_INPUT_REQUEST_IDLE;
+    request->deadline.kind = VIM_DEADLINE_IMMEDIATE;
+    request->deadline.at = 0;
+    request->timedout = FALSE;
+    request->mapdepth = 0;
+    request->mode_deleted = FALSE;
+    request->shape_changed = FALSE;
+    request->owner = VIM_INPUT_OWNER_NONE;
+}
+
+    int
+vim_input_request_is_waiting(const vim_input_request_T *request)
+{
+    return request->phase == VIM_INPUT_REQUEST_WAITING;
+}
+
+/*
+ * Temporary experiment vehicle (event-core-exp-normal-continuation):
+ * append a marker line for the integration proof.  Silent unless
+ * $VIM_EXP_LOG names a file.  Never affects editor behavior.
+ */
+    void
+vim_exp_logf(const char *fmt, ...)
+{
+    const char *path = getenv("VIM_EXP_LOG");
+    FILE *fp;
+    va_list ap;
+
+    if (path == NULL || *path == NUL)
+	return;
+    fp = fopen(path, "a");
+    if (fp == NULL)
+	return;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+    fputc('\n', fp);
+    fclose(fp);
+}

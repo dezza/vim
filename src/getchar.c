@@ -107,7 +107,7 @@ static void	may_sync_undo(void);
 static void	free_typebuf(void);
 static void	closescript(void);
 static void	updatescript(int c);
-static int	vgetorpeek(int);
+static int	vgetorpeek(int advance, int may_yield);
 static int	inchar(char_u *buf, int maxlen, long wait_time);
 #ifdef FEAT_EVAL
 static int	do_key_input_pre(int c);
@@ -1905,6 +1905,8 @@ vgetc(void)
     int		n;
     char_u	buf[MB_MAXBYTES + 1];
     int		i;
+    int		first_vgetorpeek = TRUE;
+    int		armed_entry = vim_input_yield_arm_pending();
 
 #ifdef FEAT_EVAL
     // Do garbage collection when garbagecollect() was called previously and
@@ -1958,12 +1960,21 @@ vgetc(void)
 		// mod_mask value may change, remember we did the increment
 		did_inc = TRUE;
 	    }
-	    c = vgetorpeek(TRUE);
+	    c = vgetorpeek(TRUE, first_vgetorpeek);
+	    first_vgetorpeek = FALSE;
 	    if (did_inc)
 	    {
 		--no_mapping;
 		--allow_keys;
 	    }
+	    /* Per-invocation suspension status (not the process-global
+	     * predicate): return NUL early only when THIS read spent the
+	     * yield permission.  A nested/foreign read that completed
+	     * synchronously keeps its input even while another request
+	     * is WAITING (single slot is kept: it never spends an arm
+	     * it was not given). */
+	    if (armed_entry && !vim_input_yield_arm_pending())
+		return NUL;
 
 	    // Get two extra bytes for special keys, handle modifiers.
 	    if (c == K_SPECIAL
@@ -1976,8 +1987,8 @@ vgetc(void)
 
 		++no_mapping;
 		allow_keys = 0;		// make sure BS is not found
-		c2 = vgetorpeek(TRUE);	// no mapping for these chars
-		c = vgetorpeek(TRUE);
+		c2 = vgetorpeek(TRUE, FALSE);	// no mapping for these chars
+		c = vgetorpeek(TRUE, FALSE);
 		--no_mapping;
 		allow_keys = save_allow_keys;
 		if (c2 == KS_MODIFIER)
@@ -2009,7 +2020,7 @@ vgetc(void)
 		    int		j;
 
 		    // get menu path, it ends with a <CR>
-		    for (j = 0; (c = vgetorpeek(TRUE)) != '\r'; )
+		    for (j = 0; (c = vgetorpeek(TRUE, FALSE)) != '\r'; )
 		    {
 			name[j] = c;
 			if (j < 199)
@@ -2053,7 +2064,7 @@ vgetc(void)
 
 		    // Handle <SID>{sid};  Do up to 20 digits for safety.
 		    last_used_sid = 0;
-		    for (j = 0; j < 20 && SAFE_isdigit(c = vgetorpeek(TRUE)); ++j)
+		    for (j = 0; j < 20 && SAFE_isdigit(c = vgetorpeek(TRUE, FALSE)); ++j)
 			last_used_sid = last_used_sid * 10 + (c - '0');
 		    last_used_map = NULL;
 		    continue;
@@ -2070,7 +2081,7 @@ vgetc(void)
 		buf[0] = c;
 		for (i = 1; i < n; ++i)
 		{
-		    buf[i] = vgetorpeek(TRUE);
+		    buf[i] = vgetorpeek(TRUE, FALSE);
 		    if (buf[i] == K_SPECIAL
 #ifdef FEAT_GUI
 			    || (buf[i] == CSI)
@@ -2083,8 +2094,8 @@ vgetc(void)
 			// represents a CSI (0x9B),
 			// or a K_SPECIAL - KS_EXTRA - KE_CSI, which is CSI
 			// too.
-			c = vgetorpeek(TRUE);
-			if (vgetorpeek(TRUE) == KE_CSI && c == KS_EXTRA)
+			c = vgetorpeek(TRUE, FALSE);
+			if (vgetorpeek(TRUE, FALSE) == KE_CSI && c == KS_EXTRA)
 			    buf[i] = CSI;
 		    }
 		}
@@ -2297,7 +2308,8 @@ safe_vgetc(void)
     int	c;
 
     c = vgetc();
-    if (c == NUL)
+    if (c == NUL
+	    && !vim_input_request_is_waiting(&vim_cur_input_request))
 	c = get_keystroke();
     return c;
 }
@@ -2330,9 +2342,22 @@ plain_vgetc(void)
     int c = plain_vgetc_nopaste();
 
     if (c == K_PS)
+    {
+	/* Bind the yield permission to the intended read: park any arm an
+	 * outer resumable read still holds across the nested legacy-only
+	 * paste (which owns no continuation), then restore it so the
+	 * outer read observes its own outcome.  Parked, not consumed:
+	 * the nested reads keep legacy blocking/refusal behavior and
+	 * can never suspend ownerless, and the outer
+	 * spent-permission signal still means exactly "this read
+	 * yielded". */
+	int outer_armed = vim_input_take_yield_arm();
 	// Only handle the first pasted character.  Drop the rest, since we
 	// don't know what to do with it.
 	c = bracketed_paste(PASTE_ONE_CHAR, FALSE, NULL);
+	if (outer_armed)
+	    vim_input_arm_yield();
+    }
 
     return c;
 }
@@ -2348,7 +2373,7 @@ vpeekc(void)
 {
     if (can_get_old_char())
 	return old_char;
-    return vgetorpeek(FALSE);
+    return vgetorpeek(FALSE, FALSE);
 }
 
 #if defined(FEAT_TERMRESPONSE) || defined(FEAT_TERMINAL)
@@ -3497,8 +3522,31 @@ check_end_reg_executing(int advance)
  * Only returns one byte (of a multi-byte character).
  * K_SPECIAL and CSI may be escaped, need to get two more bytes then.
  */
+/*
+ * Undo one round of partial-match display, exactly balancing the prologue
+ * that shows partially matched characters before waiting.  Shared by the
+ * post-inchar path and the suspend path so the showcmd stack can never
+ * leak across a yield.
+ */
+    static void
+vgetorpeek_undo_display(int showcmd_idx, int showing_partial)
+{
+    if (showcmd_idx != 0)
+	pop_showcmd();
+    if (showing_partial)
+    {
+	if (State & MODE_INSERT)
+	    edit_unputchar();
+	if ((State & MODE_CMDLINE)
+			&& get_cmdline_info()->cmdbuff != NULL)
+	    unputcmdline();
+	else
+	    setcursor();	// put cursor back where it belongs
+    }
+}
+
     static int
-vgetorpeek(int advance)
+vgetorpeek(int advance, int may_yield)
 {
     int		c;
     int		timedout = FALSE;	// waited for more than 'timeoutlen'
@@ -3513,6 +3561,8 @@ vgetorpeek(int advance)
     int		n;
     int		old_wcol, old_wrow;
     int		wait_tb_len;
+    int		got_typeahead = FALSE;	// consumed typeahead_char this call
+    int		resumed_request = FALSE;	// entry consumed a resume token
 
     /*
      * This function doesn't work very well when called recursively.  This may
@@ -3525,10 +3575,30 @@ vgetorpeek(int advance)
      * Using ":normal" can also do this, but it saves the typeahead buffer,
      * thus it should be OK.  But don't get a key from the user then.
      */
-    if (vgetc_busy > 0 && ex_normal_busy == 0)
-	return NUL;
+    resumed_request = vim_input_take_resume();
+    if (resumed_request)
+    {
+	/* Resumption of a suspended logical request: busy ownership was
+	 * retained across the yield.  Restore the cross-wait scalars; the
+	 * typeahead/stuff prefix below re-runs harmlessly on current state
+	 * except for an already-consumed typeahead byte, which the yield
+	 * gate excludes.  No second ++vgetc_busy applies here. */
+	timedout = vim_cur_input_request.timedout;
+	mapdepth = vim_cur_input_request.mapdepth;
+	mode_deleted = vim_cur_input_request.mode_deleted;
+#ifdef FEAT_GUI
+	shape_changed = vim_cur_input_request.shape_changed;
+#endif
+    }
+    else
+    {
+	if ((vgetc_busy > 0
+		|| vim_input_request_is_waiting(&vim_cur_input_request))
+		&& ex_normal_busy == 0)
+	    return NUL;
 
-    ++vgetc_busy;
+	++vgetc_busy;
+    }
 
     if (advance)
     {
@@ -3548,7 +3618,10 @@ vgetorpeek(int advance)
 	{
 	    c = typeahead_char;
 	    if (advance)
+	    {
 		typeahead_char = 0;
+		got_typeahead = TRUE;
+	    }
 	}
 	else
 	    c = read_readbuffers(advance);
@@ -3930,6 +4003,39 @@ vgetorpeek(int advance)
 					    advance, typebuf.tb_len > 0, keylen,
 					    &input_wait);
 		    wait_time = input_wait.wait_ms;
+
+		    if (may_yield
+			    && vim_input_yield_allowed()
+			    && vgetc_busy == 1
+			    && !got_typeahead
+			    && !input_available()
+			    && (!vim_input_request_is_waiting(
+					    &vim_cur_input_request)
+				|| resumed_request)
+			    && vim_input_take_yield_arm())
+		    {
+			/* Suspend instead of blocking: display already
+			 * balanced above, busy stays held, typebuf and
+			 * globals stay untouched for resume.  The arm is
+			 * consumed here so no other read can spend it, and
+			 * the deadline is kept across re-yields: only the
+			 * first suspend of a logical request sets it. */
+			vgetorpeek_undo_display(showcmd_idx,
+							    showing_partial);
+			if (!vim_input_request_is_waiting(
+						&vim_cur_input_request))
+			    vim_cur_input_request.deadline =
+							input_wait.deadline;
+			vim_cur_input_request.timedout = timedout;
+			vim_cur_input_request.mapdepth = mapdepth;
+			vim_cur_input_request.mode_deleted = mode_deleted;
+#ifdef FEAT_GUI
+			vim_cur_input_request.shape_changed = shape_changed;
+#endif
+			vim_cur_input_request.phase =
+						VIM_INPUT_REQUEST_WAITING;
+			return NUL;
+		    }
 		}
 
 		wait_tb_len = typebuf.tb_len;
@@ -3937,18 +4043,7 @@ vgetorpeek(int advance)
 			typebuf.tb_buflen - typebuf.tb_off - typebuf.tb_len - 1,
 			wait_time);
 
-		if (showcmd_idx != 0)
-		    pop_showcmd();
-		if (showing_partial)
-		{
-		    if (State & MODE_INSERT)
-			edit_unputchar();
-		    if ((State & MODE_CMDLINE)
-					&& get_cmdline_info()->cmdbuff != NULL)
-			unputcmdline();
-		    else
-			setcursor();	// put cursor back where it belongs
-		}
+		vgetorpeek_undo_display(showcmd_idx, showing_partial);
 
 		if (c < 0)
 		    continue;		// end of input script reached
@@ -4015,6 +4110,12 @@ vgetorpeek(int advance)
     }
 
     --vgetc_busy;
+    if (resumed_request)
+	/* A resumed request that runs to completion owns no further
+	 * suspension: release it so later reads start fresh.  Fresh
+	 * completions never touch another suspension (only the resumer
+	 * clears, and only its own). */
+	vim_input_request_clear(&vim_cur_input_request);
 
     return c;
 }
@@ -4166,6 +4267,58 @@ inchar(
 }
 
 /*
+ * Temporary experiment vehicle (event-core-exp-normal-continuation):
+ * block for the next typed input from the outer loop, filling the
+ * typebuf tail exactly the way the legacy vgetorpeek() wait site fills
+ * it (inchar plus typed-character bookkeeping), so a resumed turn finds
+ * genuinely typed input.  The editor C stack stays unwound while this
+ * waits; that unwinding is what the experiment proves.
+ */
+    void
+vim_exp_outer_wait(vim_deadline_T deadline)
+{
+    long	wait_ms = vim_deadline_time_left(vim_loop_monotonic_clock(),
+								deadline);
+    int		c;
+
+    if (typebuf.tb_len >= typebuf.tb_buflen - 1)
+	return;
+    c = inchar(typebuf.tb_buf + typebuf.tb_off + typebuf.tb_len,
+	    typebuf.tb_buflen - typebuf.tb_off - typebuf.tb_len - 1,
+	    wait_ms);
+    if (c <= 0)
+	return;	    // end of script or nothing arrived before the deadline
+    while (typebuf.tb_buf[typebuf.tb_off + typebuf.tb_len] != NUL)
+	typebuf.tb_noremap[typebuf.tb_off + typebuf.tb_len++] = RM_YES;
+#ifdef HAVE_INPUT_METHOD
+    // Get IM status right after getting keys, not after the
+    // timeout for a mapping (focus may be lost by then).
+    vgetc_im_active = im_get_status();
+#endif
+}
+
+/*
+ * Defined reset path for a suspended logical input request
+ * (event-core-exp-normal-continuation): abandon after error unwind or
+ * when the outer driver drops the resumption.  Idles the request and
+ * releases the single busy count the suspension holds, so the next
+ * fresh read starts clean instead of refusing all input.  Drops any
+ * stale one-shot arms with it.
+ */
+    void
+vim_input_abandon_suspended(void)
+{
+    if (vim_input_request_is_waiting(&vim_cur_input_request))
+    {
+	vim_input_request_clear(&vim_cur_input_request);
+	if (vgetc_busy > 0)
+	    --vgetc_busy;
+    }
+    (void)vim_input_take_resume();
+    (void)vim_input_take_yield_arm();
+}
+
+/*
  * Fix typed characters for use by vgetc() and check_termcode().
  * "buf[]" must have room to triple the number of bytes!
  * Returns the new length.
@@ -4284,7 +4437,7 @@ getcmdkeycmd(
 	    break;
 	}
 
-	if (vgetorpeek(FALSE) == NUL)
+	if (vgetorpeek(FALSE, FALSE) == NUL)
 	{
 	    // incomplete <Cmd> is an error, because there is not much the user
 	    // could do in this state.
@@ -4294,13 +4447,13 @@ getcmdkeycmd(
 	}
 
 	// Get one character at a time.
-	c1 = vgetorpeek(TRUE);
+	c1 = vgetorpeek(TRUE, FALSE);
 
 	// Get two extra bytes for special keys
 	if (c1 == K_SPECIAL)
 	{
-	    c1 = vgetorpeek(TRUE);
-	    c2 = vgetorpeek(TRUE);
+	    c1 = vgetorpeek(TRUE, FALSE);
+	    c2 = vgetorpeek(TRUE, FALSE);
 	    if (c1 == KS_MODIFIER)
 	    {
 		cmod = c2;

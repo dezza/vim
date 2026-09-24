@@ -13,6 +13,7 @@
  */
 
 #include "vim.h"
+#include "event_input.h"
 
 static int	VIsual_mode_orig = NUL;		// saved Visual mode
 
@@ -353,6 +354,191 @@ normal_cmd_needs_more_chars(cmdarg_T *cap, short_u cmd_flags)
 }
 
 /*
+ * Suspended Normal input continuation (experiment:
+ * event-core-exp-normal-continuation).  Saved when a get_more_chars()
+ * read yields; a later turn restores it and resumes at the recorded
+ * wait.  The cap copy keeps oap pointing at persistent driver storage;
+ * globals (State, no_mapping, IM state, counters) stay held exactly as
+ * a legacy blocking wait would leave them.  Saved only into a free
+ * slot; a nested suspend during an outstanding one falls back to
+ * legacy blocking behavior elsewhere (documented experiment scope).
+ */
+typedef enum
+{
+    NORMAL_MORECHARS_NONE,
+    NORMAL_MORECHARS_NCHAR,
+    NORMAL_MORECHARS_EXTRA
+} normal_morechars_phase_T;
+
+typedef struct
+{
+    normal_morechars_phase_T	phase;
+    int				repl;
+    int				lit;
+    int				langmap_active;
+    int				cp_extra;	// EXTRA only: wait reads
+						// cap->extra_char, not nchar
+#ifdef HAVE_INPUT_METHOD
+    int				save_smd;
+#endif
+} normal_morechars_cont_T;
+
+/*
+ * Reverse the get_more_chars() mid-section setup (entry pair excluded):
+ * bracketed-paste output, IM state, p_smd, langmap adjustment and the
+ * Replace/Langmap State.  Mirrors the completion path below so a suspend
+ * (and an abandon via vim_normal_discard_continuation()) leaves no owned
+ * temporary state behind while WAITed.  Counterpart setup re-runs on a
+ * legitimate resume before the recorded read.
+ */
+    static void
+morechars_unwind_midsection(
+	int	repl,
+	int	lang,
+	int	langmap_active
+#ifdef HAVE_INPUT_METHOD
+	, int	save_smd
+#endif
+	)
+{
+    if ((State & MODE_INSERT) && !p_ek)
+    {
+	MAY_WANT_TO_LOG_THIS;
+
+	// Re-enable bracketed paste mode and modifyOtherKeys
+	out_str_t_BE();
+	out_str_t_TI();
+    }
+#ifdef HAVE_INPUT_METHOD
+    if (lang)
+    {
+	if (curbuf->b_p_iminsert != B_IMODE_LMAP)
+	    im_save_status(&curbuf->b_p_iminsert);
+	im_set_active(FALSE);
+    }
+    p_smd = save_smd;
+#endif
+    if (langmap_active)
+    {
+	// Undo the decrement done by the setup
+	++no_mapping;
+	++allow_keys;
+    }
+    if (repl || langmap_active)
+	State = MODE_NORMAL_BUSY;
+}
+
+typedef struct
+{
+    int			active;
+    cmdarg_T		cap;
+    int			idx;
+    int			need_flushbuf;
+    int			old_col;
+    int			save_did_cursorhold;
+    // Owner-session snapshot (PR08 repair): globals the suspended
+    // command depends on, taken once with the record below and
+    // retained across re-yields.  The command runs in the current
+    // buffer/window/mode; anything left changed there invalidates it.
+    // Buffer pointer compared, never dereferenced.  Cursor position
+    // deliberately excluded: harmless cursor moves must not invalidate.
+    int			snap_finish_op;
+    long		snap_opcount;
+    int			snap_state;
+    buf_T		*snap_buf;
+    int			snap_fnum;
+    int			snap_win_id;
+    int			snap_visual;
+} normal_input_cont_T;
+
+static normal_morechars_cont_T morechars_cont =
+    {NORMAL_MORECHARS_NONE};
+static int morechars_resume_armed = FALSE;
+static normal_input_cont_T normal_input_cont = {FALSE};
+static int normal_resume_armed = FALSE;
+
+    static int
+take_morechars_resume(void)
+{
+    int armed = morechars_resume_armed;
+
+    morechars_resume_armed = FALSE;
+    return armed;
+}
+
+    void
+vim_normal_arm_resume(void)
+{
+    normal_resume_armed = TRUE;
+}
+
+    int
+vim_normal_take_resume(void)
+{
+    int armed = normal_resume_armed;
+
+    normal_resume_armed = FALSE;
+    return armed;
+}
+
+/*
+ * Defined reset path for the Normal continuation
+ * (event-core-exp-normal-continuation): discard after error unwind or
+ * when the outer driver drops the resumption, so a later suspend saves
+ * fresh state instead of resuming a dead command.  Drops stale arms.
+ * By construction no counters or modes are held while WAITed (every
+ * suspend unwinds its owned entry/mid-section setups, re-applied only
+ * on legitimate resume), so discarding the records suffices: there is
+ * nothing phase-owned left to release.
+ */
+    void
+vim_normal_discard_continuation(void)
+{
+    normal_input_cont.active = FALSE;
+    morechars_cont.phase = NORMAL_MORECHARS_NONE;
+    (void)take_morechars_resume();
+    (void)vim_normal_take_resume();
+}
+
+    int
+vim_normal_continuation_active(void)
+{
+    return normal_input_cont.active
+		|| morechars_cont.phase != NORMAL_MORECHARS_NONE;
+}
+
+/*
+ * Resume validity (PR08 repair): a suspended Normal command may resume
+ * only while the session that suspended it still owns the command
+ * state.  The lower request must still be bound to this owner, the
+ * slot still active, and every snapshotted global equal: a callback
+ * that durably changed operator state, mode, buffer, window or visual
+ * invalidates the session, while harmless work (or changes correctly
+ * restored) keeps it valid.  Cursor position is deliberately not
+ * compared.  Consumes nothing; the caller abandons (shared cleanup)
+ * or dispatches on the answer.
+ */
+    int
+vim_normal_resume_validate(void)
+{
+    if (!vim_input_request_is_waiting(&vim_cur_input_request)
+	    || vim_cur_input_request.owner != VIM_INPUT_OWNER_NORMAL
+	    || !normal_input_cont.active)
+	// Nothing owned here (or already abandoned): fresh turn.
+	return FALSE;
+    if (curbuf == NULL || curwin == NULL
+	    || finish_op != normal_input_cont.snap_finish_op
+	    || opcount != normal_input_cont.snap_opcount
+	    || State != normal_input_cont.snap_state
+	    || VIsual_active != normal_input_cont.snap_visual
+	    || curbuf != normal_input_cont.snap_buf
+	    || curbuf->b_fnum != normal_input_cont.snap_fnum
+	    || curwin->w_id != normal_input_cont.snap_win_id)
+	return FALSE;
+    return TRUE;
+}
+
+/*
  * Get one or more additional characters for a normal command.
  * Return the updated command index (if changed).
  */
@@ -372,6 +558,36 @@ normal_cmd_get_more_chars(
 #ifdef HAVE_INPUT_METHOD
     int		save_smd;	// saved value of p_smd
 #endif
+    int		resumed_here = FALSE;   // this call resumes a suspension
+
+    resumed_here = take_morechars_resume()
+			    && morechars_cont.phase != NORMAL_MORECHARS_NONE;
+    if (resumed_here)
+    {
+	/* Resume turn: temporaries were unwound before the yield, so
+	 * restore the wait-site locals and re-apply the setups below
+	 * before the recorded read.  Arm the input-level resume token:
+	 * this turn's first vgetorpeek() is the recorded owner, so it
+	 * must restore (not refuse) the suspended logical request. */
+	repl = morechars_cont.repl;
+	lit = morechars_cont.lit;
+	langmap_active = morechars_cont.langmap_active;
+#ifdef HAVE_INPUT_METHOD
+	save_smd = morechars_cont.save_smd;
+#endif
+	vim_input_arm_resume();
+	if (morechars_cont.phase == NORMAL_MORECHARS_EXTRA)
+	{
+	    cp = morechars_cont.cp_extra ? &cap->extra_char : &cap->nchar;
+	    lang = (repl || (nv_cmds[idx_arg].cmd_flags & NV_LANG));
+	}
+	// Re-apply the entry setup unwound before WAIT.
+	++no_mapping;
+	++allow_keys;
+	if (morechars_cont.phase == NORMAL_MORECHARS_EXTRA)
+	    goto resume_extra_setup;
+	goto resume_nchar;
+    }
 
     ++no_mapping;
     ++allow_keys;		// no mapping for nchar, but allow key codes
@@ -384,7 +600,28 @@ normal_cmd_get_more_chars(
 	 * For 'g' get the next character now, so that we can check for
 	 * "gr", "g'" and "g`".
 	 */
+resume_nchar:
+	(void)vim_input_take_yield_arm();
+	vim_input_arm_yield();
 	cap->nchar = plain_vgetc();
+	{
+	    int yielded_here = !vim_input_take_yield_arm();
+
+	    if (yielded_here
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		/* Suspend: unwind the owned entry setup so no temporary
+		 * input semantics leak while WAITed; re-applied on resume
+		 * above.  Mid-section setup has not run yet for this wait,
+		 * so only the phase is recorded here. */
+		--no_mapping;
+		--allow_keys;
+		if (morechars_cont.phase == NORMAL_MORECHARS_NONE
+			|| resumed_here)
+		    morechars_cont.phase = NORMAL_MORECHARS_NCHAR;
+		return idx;
+	    }
+	}
 	LANGMAP_ADJUST(cap->nchar, TRUE);
 	*need_flushbuf |= add_to_showcmd(cap->nchar);
 	if (cap->nchar == 'r' || cap->nchar == '\'' || cap->nchar == '`'
@@ -408,8 +645,11 @@ normal_cmd_get_more_chars(
     lang = (repl || (nv_cmds[idx].cmd_flags & NV_LANG));
 
     /*
-     * Get a second or third character.
+     * Get a second or third character.  Resume rejoins here to re-apply
+     * the mid-section setup unwound before WAIT (cp/lang restored above
+     * from the continuation, entry pair re-applied with them).
      */
+resume_extra_setup:
     if (cp != NULL)
     {
 	if (repl)
@@ -449,7 +689,40 @@ normal_cmd_get_more_chars(
 	    out_str_t_TE();
 	}
 
+	(void)vim_input_take_yield_arm();
+	vim_input_arm_yield();
 	*cp = plain_vgetc();
+	{
+	    int yielded_here = !vim_input_take_yield_arm();
+
+	    if (yielded_here
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		/* Suspend: unwind the owned mid-section and entry setups
+		 * so nothing temporary leaks while WAITed; both re-apply
+		 * on resume above.  Persist the wait-site locals. */
+		morechars_unwind_midsection(repl, lang, langmap_active
+#ifdef HAVE_INPUT_METHOD
+			, save_smd
+#endif
+			);
+		--no_mapping;
+		--allow_keys;
+		if (morechars_cont.phase == NORMAL_MORECHARS_NONE
+			|| resumed_here)
+		{
+		    morechars_cont.phase = NORMAL_MORECHARS_EXTRA;
+		    morechars_cont.repl = repl;
+		    morechars_cont.lit = lit;
+		    morechars_cont.langmap_active = langmap_active;
+		    morechars_cont.cp_extra = (cp == &cap->extra_char);
+#ifdef HAVE_INPUT_METHOD
+		    morechars_cont.save_smd = save_smd;
+#endif
+		}
+		return idx;
+	    }
+	}
 
 	if ((State & MODE_INSERT) && !p_ek)
 	{
@@ -695,9 +968,25 @@ normal_cmd(
     int		idx;
     int		set_prevcount = FALSE;
     int		save_did_cursorhold = did_cursorhold;
+    int		did_resume_input = FALSE;   // this turn resumed a suspension
 #ifdef FEAT_EVAL
     int		did_visual_op = FALSE;
 #endif
+
+    if (vim_normal_take_resume() && normal_input_cont.active)
+    {
+	/* Resume turn: prelude state below was established before the
+	 * yield.  Restore the snapshot and jump to dispatch; the oap
+	 * pointer still designates persistent driver storage. */
+	ca = normal_input_cont.cap;
+	idx = normal_input_cont.idx;
+	need_flushbuf = normal_input_cont.need_flushbuf;
+	old_col = normal_input_cont.old_col;
+	save_did_cursorhold = normal_input_cont.save_did_cursorhold;
+	morechars_resume_armed = TRUE;
+	did_resume_input = TRUE;
+	goto resume_dispatch;
+    }
 
     CLEAR_FIELD(ca);	// also resets ca.retval
     ca.oap = oap;
@@ -895,8 +1184,52 @@ normal_cmd(
 #endif
 
     // Get additional characters if we need them.
+resume_dispatch:
     if (normal_cmd_needs_more_chars(&ca, nv_cmds[idx].cmd_flags))
 	idx = normal_cmd_get_more_chars(idx, &ca, &need_flushbuf);
+    if (vim_input_request_is_waiting(&vim_cur_input_request))
+    {
+	/* Suspend: get_more_chars() persisted its own wait state above.
+	 * Snapshot the command state for resume; globals stay held.
+	 * Saved only into a free slot; a nested suspend during an
+	 * outstanding one keeps the legacy blocking path elsewhere
+	 * (documented experiment scope).  The owner binding and the
+	 * session snapshot are first-suspend only: a validated resume
+	 * runs the same session, so they stay accurate across re-yields.
+	 * Buffer pointer compared, never dereferenced. */
+	if (!normal_input_cont.active)
+	{
+	    normal_input_cont.active = TRUE;
+	    normal_input_cont.cap = ca;
+	    normal_input_cont.idx = idx;
+	    normal_input_cont.need_flushbuf = need_flushbuf;
+	    normal_input_cont.old_col = old_col;
+	    normal_input_cont.save_did_cursorhold = save_did_cursorhold;
+	    normal_input_cont.snap_finish_op = finish_op;
+	    normal_input_cont.snap_opcount = opcount;
+	    normal_input_cont.snap_state = State;
+	    normal_input_cont.snap_buf = curbuf;
+	    normal_input_cont.snap_fnum = curbuf == NULL
+						? -1 : curbuf->b_fnum;
+	    normal_input_cont.snap_win_id = curwin == NULL
+						? -1 : curwin->w_id;
+	    normal_input_cont.snap_visual = VIsual_active;
+	    vim_cur_input_request.owner = VIM_INPUT_OWNER_NORMAL;
+	}
+	return;
+    }
+    if (did_resume_input)
+    {
+	/* Resumed command ran to completion without re-suspending:
+	 * release both continuation slots so the next suspend saves
+	 * fresh state.  Fresh completions never clear: a nested
+	 * normal_cmd() completing during an outstanding outer suspend
+	 * must not release the outer slots. */
+	vim_exp_logf("EXP EXEC cmd=%d nchar=%d extra=%d",
+		ca.cmdchar, ca.nchar, ca.extra_char);
+	normal_input_cont.active = FALSE;
+	morechars_cont.phase = NORMAL_MORECHARS_NONE;
+    }
 
     // Flush the showcmd characters onto the screen so we can see them while
     // the command is being executed.  Only do this when the shown command was

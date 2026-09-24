@@ -10,6 +10,7 @@
 #define EXTERN
 #include "vim.h"
 #include "event_driver.h"
+#include "event_input.h"
 
 #ifdef __CYGWIN__
 # include <cygwin/version.h>
@@ -1405,14 +1406,90 @@ vim_editor_driver_init(vim_editor_driver_T *driver, int cmdwin, int noexmode)
     current_oap = &driver->oa;
     driver->previous_got_int = FALSE;
     driver->allow_blocking = TRUE;
+    driver->resuming = FALSE;
+    driver->wait_deadline.kind = VIM_DEADLINE_IMMEDIATE;
+    driver->wait_deadline.at = 0;
     driver->cmdwin = cmdwin;
     driver->noexmode = noexmode;
     clear_oparg(&driver->oa);
 }
 
+/*
+ * Release a stale suspension: the suspended lower request (plus its
+ * held vgetc_busy ownership), every editor continuation slot with
+ * their resume arms, and any pending operator state in the driver's
+ * command argument (so the fresh turn starts clean, not mid-operator).
+ * Typeahead is never touched: callback-created input stays available
+ * to fresh processing.  Shared by the fresh-turn entry below and the
+ * resume validator: one cleanup path, not two.
+ */
+    static void
+vim_editor_discard_suspended_state(oparg_T *oap)
+{
+    vim_input_abandon_suspended();
+    vim_normal_discard_continuation();
+    clearop(oap);
+}
+
+/*
+ * Resume dispatch by owner (PR08 repair): after the outer wait,
+ * validate the bound continuation (if any) with its owner's own
+ * validator.  Later owners (Insert, Cmdline) extend the switch in
+ * their own commits.  Consumes nothing; FALSE means abandon (shared
+ * cleanup) and process current state as fresh work.
+ */
+    static int
+vim_editor_resume_validate(void)
+{
+    if (!vim_input_request_is_waiting(&vim_cur_input_request))
+	// Nothing suspended (or already abandoned): fresh turn.
+	return FALSE;
+    if (vim_cur_input_request.owner == VIM_INPUT_OWNER_NORMAL)
+	return vim_normal_resume_validate();
+    // No bound owner (or owner without validator yet): fresh turn.
+    return FALSE;
+}
+
     vim_editor_turn_result_T
 vim_editor_driver_turn(vim_editor_driver_T *driver)
 {
+	/* Abandoned suspension (error unwind, dropped resumption): a fresh
+	 * turn must never inherit a half-held logical request, which would
+	 * refuse all further input.  Resume turns keep their state. */
+	if (!driver->resuming
+		&& (vim_input_request_is_waiting(&vim_cur_input_request)
+		    || vim_normal_continuation_active()))
+	    vim_editor_discard_suspended_state(&driver->oa);
+
+	/* Continuation-resume turn: dispatch to the suspended command
+	 * before fresh-turn policy.  The policy below (timestamp checks,
+	 * wait_return prompts, start-insert stuffing, got_int flushing,
+	 * SafeState/deferred events, NEED_INPUT) is semantically a fresh
+	 * command boundary: running it first would fire Normal-mode
+	 * events while no Normal command is starting, stuff keys into a
+	 * pending session, or return NEED_INPUT with an empty typebuf so
+	 * an already-suspended finite wait never observes its expiry.
+	 * Display sync and deferred servicing resume on subsequent fresh
+	 * turns; terminal_loop cannot run here (it blocks). */
+	if (driver->resuming && vim_normal_continuation_active())
+	{
+	    driver->resuming = FALSE;
+	    vim_normal_arm_resume();
+#ifdef FEAT_TERMINAL
+	    skip_term_loop = FALSE;
+#endif
+	    normal_cmd(&driver->oa, TRUE);
+	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		driver->wait_deadline =
+				vim_cur_input_request.deadline;
+		(void)vim_normal_take_resume();
+		return VIM_EDITOR_WAIT;
+	    }
+	    (void)vim_normal_take_resume();
+	    return VIM_EDITOR_CONTINUE;
+	}
+
 	if (stuff_empty())
 	{
 	    did_check_timestamps = FALSE;
@@ -1641,6 +1718,11 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 			&& stuff_empty() && !input_available())
 	    return VIM_EDITOR_NEED_INPUT;
 
+	/* Stale input yield-arms never span turns: every arm is consumed
+	 * or dropped within its own read attempt, except across LONGJMP
+	 * abandonment (same exposure class as legacy counter state). */
+	(void)vim_input_take_yield_arm();
+
 	if (exmode_active)
 	{
 	    if (driver->noexmode)   // End of ":global/path/visual" commands
@@ -1658,8 +1740,20 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		// If terminal_loop() returns OK we got a key that is handled
 		// in Normal mode.  With FAIL we first need to position the
 		// cursor and the screen needs to be redrawn.
+		if (driver->resuming)
+		{
+		    driver->resuming = FALSE;
+		    vim_normal_arm_resume();
+		}
 		if (terminal_loop(TRUE) == OK)
 		    normal_cmd(&driver->oa, TRUE);
+		if (vim_input_request_is_waiting(&vim_cur_input_request))
+		{
+		    driver->wait_deadline =
+				    vim_cur_input_request.deadline;
+		    (void)vim_normal_take_resume();
+		    return VIM_EDITOR_WAIT;
+		}
 	    }
 	    else
 #endif
@@ -1667,9 +1761,22 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 #ifdef FEAT_TERMINAL
 		skip_term_loop = FALSE;
 #endif
+		if (driver->resuming)
+		{
+		    driver->resuming = FALSE;
+		    vim_normal_arm_resume();
+		}
 		normal_cmd(&driver->oa, TRUE);
+		if (vim_input_request_is_waiting(&vim_cur_input_request))
+		{
+		    driver->wait_deadline =
+				    vim_cur_input_request.deadline;
+		    (void)vim_normal_take_resume();
+		    return VIM_EDITOR_WAIT;
+		}
 	    }
 	}
+    (void)vim_normal_take_resume();
     return VIM_EDITOR_CONTINUE;
 }
 
@@ -1695,6 +1802,8 @@ main_loop(
     int		noexmode)   // TRUE when return on entering Ex mode
 {
     vim_editor_driver_T driver;
+    int			exp_outer_wait = FALSE;
+    vim_editor_turn_result_T turn_res;
 
 #if defined(FEAT_X11) && defined(FEAT_XCLIPBOARD)
     // Setup to catch a terminating error from the X server.  Just ignore
@@ -1705,10 +1814,58 @@ main_loop(
 	x_restore_state();
 #endif
     vim_editor_driver_init(&driver, cmdwin, noexmode);
-    while ((!driver.cmdwin || cmdwin_result == 0)
-	    && vim_editor_driver_turn(&driver) == VIM_EDITOR_CONTINUE)
+    // Temporary experiment vehicle (event-core-exp-normal-continuation):
+    // with $VIM_EXP_NORMAL_YIELD set, a WAIT turn proves the editor stack
+    // unwound out of vim_editor_driver_turn(); the outer loop then waits
+    // for the next key itself and resumes on the following turn.
+    exp_outer_wait = mch_getenv((char_u *)"VIM_EXP_NORMAL_YIELD") != NULL;
+    if (exp_outer_wait)
+	vim_input_set_yield_allowed(TRUE);
+    while ((!driver.cmdwin || cmdwin_result == 0))
     {
-	// All work happens in vim_editor_driver_turn().
+	turn_res = vim_editor_driver_turn(&driver);
+	if (turn_res == VIM_EDITOR_CONTINUE)
+	    continue;
+	if (turn_res == VIM_EDITOR_WAIT && exp_outer_wait)
+	{
+	    vim_exp_logf("EXP WAIT deadline=%d",
+				    (int)driver.wait_deadline.kind);
+	    /* While-WAITed ownership probe: every suspending phase must
+	     * have unwound its temporary counters before yielding, so a
+	     * WAIT turn always observes the idle baseline here. */
+	    vim_exp_logf("EXP COUNTERS no_mapping=%d allow_keys=%d",
+				    no_mapping, allow_keys);
+	    vim_exp_outer_wait(driver.wait_deadline);
+	    if (mch_getenv((char_u *)"VIM_EXP_DROP_RESUME") != NULL)
+	    {
+		/* Test-only abandon path: skip resumption so the next
+		 * turn takes the fresh-turn abandon branch instead. */
+		vim_exp_logf("EXP ABANDON");
+		continue;
+	    }
+	    /* Resume only a still-valid owning session: a callback
+	     * during the wait may have durably changed the suspended
+	     * command's operator state, mode, buffer, window or visual
+	     * state (e.g. synchronous feedkeys('x') commands), leaving
+	     * slot and request active but orphaned.  Each owner
+	     * validates its own continuation against the bound request;
+	     * on mismatch abandon here and process current state (and
+	     * any callback-created typeahead, which cleanup preserves)
+	     * as fresh work instead of resuming stale state. */
+	    if (vim_editor_resume_validate())
+	    {
+		driver.resuming = TRUE;
+		vim_exp_logf("EXP RESUME");
+	    }
+	    else
+	    {
+		vim_editor_discard_suspended_state(&driver.oa);
+		vim_exp_logf("EXP ABANDON");
+	    }
+	    continue;
+	}
+	// All other work happens in vim_editor_driver_turn().
+	break;
     }
     vim_editor_driver_destroy(&driver);
 }

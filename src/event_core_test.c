@@ -893,9 +893,201 @@ test_input_wait_deadlines(void)
     p_ttm = save_ttm;
 }
 
+    static void
+test_input_request_lifecycle(void)
+{
+    vim_input_request_T request;
+
+    vim_input_request_clear(&request);
+    assert(!vim_input_request_is_waiting(&request));
+    request.phase = VIM_INPUT_REQUEST_WAITING;
+    assert(vim_input_request_is_waiting(&request));
+    vim_input_request_clear(&request);
+    assert(!vim_input_request_is_waiting(&request));
+    assert(request.deadline.kind == VIM_DEADLINE_IMMEDIATE);
+    assert(request.timedout == FALSE);
+    assert(request.mapdepth == 0);
+}
+
+    static void
+test_input_yield_tokens(void)
+{
+    vim_input_set_yield_allowed(FALSE);
+    assert(!vim_input_yield_allowed());
+    vim_input_set_yield_allowed(TRUE);
+    assert(vim_input_yield_allowed());
+    vim_input_set_yield_allowed(FALSE);
+    assert(!vim_input_take_yield_arm());
+    vim_input_arm_yield();
+    assert(vim_input_take_yield_arm());
+    assert(!vim_input_take_yield_arm());
+    assert(!vim_input_take_resume());
+    vim_input_arm_resume();
+    assert(vim_input_take_resume());
+    assert(!vim_input_take_resume());
+    vim_normal_arm_resume();
+    assert(vim_normal_take_resume());
+    assert(!vim_normal_take_resume());
+}
+
+    static tabpage_T *yield_save_curtab;
+    static win_T *yield_save_curwin;
+    static char_u *yield_save_p_pt;
+    static char_u *yield_save_p_cpo;
+
+    /* Minimal valid environment for ordinary vgetc() calls, which assume
+     * editor objects this standalone binary never creates.  Test-only;
+     * production behavior is untouched. */
+    static void
+yield_harness_setup(void)
+{
+    /* vgetc() consults popup state through curtab: stub tab so
+     * popup_no_mapping() can run; nothing here creates windows. */
+    yield_save_curtab = curtab;
+    curtab = ALLOC_CLEAR_ONE(tabpage_T);
+    assert(curtab != NULL);
+    /* vgetorpeek() snapshots curwin->w_wcol/w_wrow before waiting:
+     * stub window; nothing here positions a cursor. */
+    yield_save_curwin = curwin;
+    curwin = ALLOC_CLEAR_ONE(win_T);
+    assert(curwin != NULL);
+    /* handle_mapping() and check_termcode() read 'pastetoggle' and
+     * 'cpoptions', which stay NULL without option init: empty defaults. */
+    yield_save_p_pt = p_pt;
+    yield_save_p_cpo = p_cpo;
+    p_pt = (char_u *)"";
+    p_cpo = (char_u *)"";
+    vim_input_request_clear(&vim_cur_input_request);
+}
+
+    static void
+yield_harness_teardown(void)
+{
+    vim_input_request_clear(&vim_cur_input_request);
+    p_pt = yield_save_p_pt;
+    p_cpo = yield_save_p_cpo;
+    vim_free(curwin);
+    curwin = yield_save_curwin;
+    vim_free(curtab);
+    curtab = yield_save_curtab;
+}
+
+    static void
+test_input_yield_resume(void)
+{
+    int c;
+
+    yield_harness_setup();
+    assert(typebuf.tb_len == 0);
+    vim_input_set_yield_allowed(TRUE);
+    vim_input_arm_yield();
+    c = plain_vgetc();
+    assert(c == NUL);
+    assert(vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(vgetc_busy == 1);
+    assert(vim_cur_input_request.deadline.kind == VIM_DEADLINE_INFINITE);
+    ins_typebuf((char_u *)"x", 0, 0, TRUE, FALSE);
+    vim_input_arm_resume();
+    c = plain_vgetc();
+    assert(c == 'x');
+    assert(!vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(vgetc_busy == 0);
+    vim_input_set_yield_allowed(FALSE);
+    /* FLUSH_MINIMAL: FLUSH_INPUT polls the real keyboard with inchar(),
+     * which divides by the screen size and crashes headless (SIGFPE with
+     * Rows/Columns == 0).  Minimal flush only resets the typebuf. */
+    flush_buffers(FLUSH_MINIMAL);
+    yield_harness_teardown();
+}
+
+    /*
+     * C5 regression: per-invocation suspension status.  While an outer
+     * request is WAITING, a nested/foreign read (here under
+     * ex_normal_busy, as callbacks use) that synchronously consumes
+     * input must return that input normally instead of being confused
+     * by the process-global WAITING predicate into NUL.  Before the
+     * fix, vgetc() discarded the consumed character; the outer request
+     * must stay suspended and resume correctly afterwards.
+     */
+    static void
+test_input_nested_read_during_wait(void)
+{
+    int c, c2, c3;
+    int save_ex_normal_busy = ex_normal_busy;
+
+    yield_harness_setup();
+    assert(typebuf.tb_len == 0);
+    vim_input_set_yield_allowed(TRUE);
+
+    /* Outer request suspends with no input (spends its arm). */
+    (void)vim_input_take_yield_arm();
+    vim_input_arm_yield();
+    c = plain_vgetc();
+    assert(c == NUL);
+    assert(!vim_input_yield_arm_pending());
+    assert(vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(vgetc_busy == 1);
+
+    /* Nested read consumes available input and returns it normally,
+     * even though the outer request is WAITING. */
+    ex_normal_busy = 1;
+    ins_typebuf((char_u *)"y", 0, 0, TRUE, FALSE);
+    c2 = plain_vgetc();
+    ex_normal_busy = save_ex_normal_busy;
+    assert(c2 == 'y');
+    assert(vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(vgetc_busy == 1);
+
+    /* The outer request still owns its suspension and resumes. */
+    ins_typebuf((char_u *)"z", 0, 0, TRUE, FALSE);
+    vim_input_arm_resume();
+    c3 = plain_vgetc();
+    assert(c3 == 'z');
+    assert(!vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(vgetc_busy == 0);
+
+    vim_input_set_yield_allowed(FALSE);
+    flush_buffers(FLUSH_MINIMAL);
+    yield_harness_teardown();
+}
+
+    static void
+test_input_abandon_suspended(void)
+{
+    int c;
+
+    /* A fresh turn must never inherit a half-held logical request:
+     * abandon (error unwind, dropped resumption) idles the request,
+     * releases busy ownership and discards Normal slots, so the next
+     * fresh read starts clean instead of refusing all input. */
+    yield_harness_setup();
+    vim_input_set_yield_allowed(TRUE);
+    vim_input_arm_yield();
+    c = plain_vgetc();
+    assert(c == NUL);
+    assert(vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(vgetc_busy == 1);
+    vim_input_abandon_suspended();
+    vim_normal_discard_continuation();
+    assert(!vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(vgetc_busy == 0);
+    assert(!vim_normal_continuation_active());
+    ins_typebuf((char_u *)"y", 0, 0, TRUE, FALSE);
+    c = plain_vgetc();
+    assert(c == 'y');
+    assert(!vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(vgetc_busy == 0);
+    vim_input_set_yield_allowed(FALSE);
+    flush_buffers(FLUSH_MINIMAL);
+    yield_harness_teardown();
+}
+
     int
 main(void)
 {
+    test_input_yield_resume();
+    test_input_nested_read_during_wait();
+    test_input_abandon_suspended();
     test_deadline_selection();
     test_empty_immediate_wait();
     test_ready_and_timeout();
@@ -907,6 +1099,8 @@ main(void)
     test_provider_failure();
     test_typebuf_invalidation();
     test_input_wait_deadlines();
+    test_input_request_lifecycle();
+    test_input_yield_tokens();
 #ifdef UNIX
     test_unix_immediate_empty();
     test_unix_immediate_ready();
