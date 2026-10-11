@@ -217,126 +217,6 @@ check_text_or_curbuf_locked(oparg_T *oap)
 }
 
 /*
- * Handle the count before a normal command and set cap->count0.
- */
-    static int
-normal_cmd_get_count(
-	cmdarg_T	*cap,
-	int		c,
-	int		toplevel UNUSED,
-	int		set_prevcount UNUSED,
-	int		*ctrl_w,
-	int		*need_flushbuf UNUSED)
-{
-getcount:
-    if (!(VIsual_active && VIsual_select))
-    {
-	// Handle a count before a command and compute ca.count0.
-	// Note that '0' is a command and not the start of a count, but it's
-	// part of a count after other digits.
-	while ((c >= '1' && c <= '9')
-		|| (cap->count0 != 0 && (c == K_DEL || c == K_KDEL
-			|| c == '0')))
-	{
-	    if (c == K_DEL || c == K_KDEL)
-	    {
-		cap->count0 /= 10;
-		del_from_showcmd(4);	// delete the digit and ~@%
-	    }
-	    else if (cap->count0 > 99999999L)
-	    {
-		cap->count0 = 999999999L;
-	    }
-	    else
-	    {
-		cap->count0 = cap->count0 * 10 + (c - '0');
-	    }
-#ifdef FEAT_EVAL
-	    // Set v:count here, when called from main() and not a stuffed
-	    // command, so that v:count can be used in an expression mapping
-	    // right after the count. Do set it for redo.
-	    if (toplevel && readbuf1_empty())
-		set_vcount_ca(cap, &set_prevcount);
-#endif
-	    if (*ctrl_w)
-	    {
-		++no_mapping;
-		++allow_keys;		// no mapping for nchar, but keys
-	    }
-	    ++no_zero_mapping;		// don't map zero here
-	    c = plain_vgetc();
-	    LANGMAP_ADJUST(c, TRUE);
-	    --no_zero_mapping;
-	    if (*ctrl_w)
-	    {
-		--no_mapping;
-		--allow_keys;
-	    }
-	    *need_flushbuf |= add_to_showcmd(c);
-	}
-
-	// If we got CTRL-W there may be a/another count
-	if (c == Ctrl_W && !*ctrl_w && cap->oap->op_type == OP_NOP)
-	{
-	    *ctrl_w = TRUE;
-	    cap->opcount = cap->count0;	// remember first count
-	    cap->count0 = 0;
-	    ++no_mapping;
-	    ++allow_keys;		// no mapping for nchar, but keys
-	    c = plain_vgetc();		// get next character
-	    LANGMAP_ADJUST(c, TRUE);
-	    --no_mapping;
-	    --allow_keys;
-	    *need_flushbuf |= add_to_showcmd(c);
-	    goto getcount;		// jump back
-	}
-    }
-
-    if (c == K_CURSORHOLD)
-    {
-	// Save the count values so that ca.opcount and ca.count0 are exactly
-	// the same when coming back here after handling K_CURSORHOLD.
-	cap->oap->prev_opcount = cap->opcount;
-	cap->oap->prev_count0 = cap->count0;
-    }
-    else if (cap->opcount != 0)
-    {
-	// If we're in the middle of an operator (including after entering a
-	// yank buffer with '"') AND we had a count before the operator, then
-	// that count overrides the current value of ca.count0.
-	// What this means effectively, is that commands like "3dw" get turned
-	// into "d3w" which makes things fall into place pretty neatly.
-	// If you give a count before AND after the operator, they are
-	// multiplied.
-	if (cap->count0)
-	{
-	    if (cap->opcount >= 999999999L / cap->count0)
-		cap->count0 = 999999999L;
-	    else
-		cap->count0 *= cap->opcount;
-	}
-	else
-	    cap->count0 = cap->opcount;
-    }
-
-    // Always remember the count.  It will be set to zero (on the next call,
-    // above) when there is no pending operator.
-    // When called from main(), save the count for use by the "count" built-in
-    // variable.
-    cap->opcount = cap->count0;
-    cap->count1 = (cap->count0 == 0 ? 1 : cap->count0);
-
-#ifdef FEAT_EVAL
-    // Only set v:count when called from main() and not a stuffed command.
-    // Do set it for redo.
-    if (toplevel && readbuf1_empty())
-	set_vcount(cap->count0, cap->count1, set_prevcount);
-#endif
-
-    return c;
-}
-
-/*
  * Returns TRUE if the normal command (cap) needs a second character.
  */
     static int
@@ -425,9 +305,20 @@ morechars_unwind_midsection(
 	State = MODE_NORMAL_BUSY;
 }
 
+typedef enum
+{
+    NORMAL_COUNT_NONE,
+    NORMAL_COUNT_DIGIT,
+    NORMAL_COUNT_CTRL_W
+} normal_count_phase_T;
+
 typedef struct
 {
     int			active;
+    // NONE uses the suffix helper; otherwise the next prelude read is owned.
+    normal_count_phase_T count_phase;
+    int			ctrl_w;
+    int			set_prevcount;
     // TRUE from an accepted resume until the resumed command
     // completes, re-suspends, or is discarded: the record is live
     // dispatch state of a normal_cmd() still on the stack, not
@@ -538,6 +429,7 @@ vim_normal_discard_continuation(void)
     mouse_episode_unref(normal_input_cont.mouse_owner);
     normal_input_cont.mouse_owner = NULL;
     normal_input_cont.active = FALSE;
+    normal_input_cont.count_phase = NORMAL_COUNT_NONE;
     normal_input_cont.executing = FALSE;
     morechars_cont.phase = NORMAL_MORECHARS_NONE;
     (void)take_morechars_resume();
@@ -633,7 +525,8 @@ vim_normal_resume_validate(oparg_T *oap)
     // and coupled with its helper read record.
     if (!normal_input_cont.active)
 	return FALSE;
-    if (morechars_cont.phase == NORMAL_MORECHARS_NONE)
+    if (normal_input_cont.count_phase == NORMAL_COUNT_NONE
+	    && morechars_cont.phase == NORMAL_MORECHARS_NONE)
 	return FALSE;
     // The recorded command must belong to this driver's persistent
     // argument block (rejects resuming a foreign driver's session).
@@ -652,6 +545,175 @@ vim_normal_resume_validate(oparg_T *oap)
 }
 
 /*
+ * Handle prelude counts, resuming only the read after a committed digit or
+ * CTRL-W.  Arithmetic, showcmd deletion, and first-count transfer run once.
+ */
+    static int
+normal_cmd_get_count(
+	cmdarg_T *cap,
+	int c,
+	int toplevel UNUSED,
+	int *set_prevcount UNUSED,
+	int *ctrl_w,
+	int *need_flushbuf,
+	normal_count_phase_T resume_phase,
+	normal_count_phase_T *suspended)
+{
+    int resumed_here = resume_phase != NORMAL_COUNT_NONE;
+    int owner_here = !normal_input_cont.active || cap->resumed;
+
+    if (resumed_here)
+    {
+	vim_input_arm_resume();
+	if (*ctrl_w)
+	{
+	    ++no_mapping;
+	    ++allow_keys;
+	}
+	if (resume_phase == NORMAL_COUNT_CTRL_W)
+	    goto read_ctrl_w;
+	++no_zero_mapping;
+	goto read_digit;
+    }
+
+getcount:
+    // Keep the committed count interpretation if a callback enters Select
+    // mode. Fresh entries retain the legacy gate.
+    if (resumed_here || !(VIsual_active && VIsual_select))
+    {
+	// Zero starts a command, but remains a digit once a count has begun.
+	while ((c >= '1' && c <= '9')
+		|| (cap->count0 != 0 && (c == K_DEL || c == K_KDEL || c == '0')))
+	{
+	    if (c == K_DEL || c == K_KDEL)
+	    {
+		cap->count0 /= 10;
+		del_from_showcmd(4);
+	    }
+	    else if (cap->count0 > 99999999L)
+		cap->count0 = 999999999L;
+	    else
+		cap->count0 = cap->count0 * 10 + (c - '0');
+#ifdef FEAT_EVAL
+	    if (toplevel && readbuf1_empty())
+		set_vcount_ca(cap, set_prevcount);
+#endif
+	    if (*ctrl_w)
+	    {
+		++no_mapping;
+		++allow_keys;
+	    }
+	    ++no_zero_mapping;
+read_digit:
+#ifdef FEAT_EVAL
+	    if (owner_here)
+		save_vimvars(&normal_input_cont.saved_vv);
+#endif
+	    if (owner_here)
+	    {
+		(void)vim_input_take_yield_arm();
+		vim_input_arm_yield();
+	    }
+	    c = plain_vgetc();
+	    --no_zero_mapping;
+	    if (*ctrl_w)
+	    {
+		--no_mapping;
+		--allow_keys;
+	    }
+	    if (owner_here && !vim_input_take_yield_arm()
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		*suspended = NORMAL_COUNT_DIGIT;
+		return NUL;
+	    }
+#ifdef FEAT_EVAL
+	    if (owner_here)
+		restore_vimvars(&normal_input_cont.saved_vv);
+#endif
+	    if (cap->resumed && !normal_operator_buffer_valid(cap->oap))
+		return c;
+	    LANGMAP_ADJUST(c, TRUE);
+	    *need_flushbuf |= normal_add_to_showcmd(c,
+					 cap->resumed ? cap->oap : NULL);
+	    if (cap->resumed && !normal_operator_buffer_valid(cap->oap))
+		return c;
+	}
+
+	if (c == Ctrl_W && !*ctrl_w && cap->oap->op_type == OP_NOP)
+	{
+	    *ctrl_w = TRUE;
+	    cap->opcount = cap->count0;
+	    cap->count0 = 0;
+	    ++no_mapping;
+	    ++allow_keys;
+read_ctrl_w:
+#ifdef FEAT_EVAL
+	    if (owner_here)
+		save_vimvars(&normal_input_cont.saved_vv);
+#endif
+	    if (owner_here)
+	    {
+		(void)vim_input_take_yield_arm();
+		vim_input_arm_yield();
+	    }
+	    c = plain_vgetc();
+	    --no_mapping;
+	    --allow_keys;
+	    if (owner_here && !vim_input_take_yield_arm()
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		*suspended = NORMAL_COUNT_CTRL_W;
+		return NUL;
+	    }
+#ifdef FEAT_EVAL
+	    if (owner_here)
+		restore_vimvars(&normal_input_cont.saved_vv);
+#endif
+	    if (cap->resumed && !normal_operator_buffer_valid(cap->oap))
+		return c;
+	    LANGMAP_ADJUST(c, TRUE);
+	    *need_flushbuf |= normal_add_to_showcmd(c,
+					 cap->resumed ? cap->oap : NULL);
+	    if (cap->resumed && !normal_operator_buffer_valid(cap->oap))
+		return c;
+	    goto getcount;
+	}
+    }
+
+    if (c == K_CURSORHOLD)
+    {
+	// CursorHold returns to fresh entry with these same partial counts.
+	cap->oap->prev_opcount = cap->opcount;
+	cap->oap->prev_count0 = cap->count0;
+    }
+    else if (cap->opcount != 0)
+    {
+	// Counts on both sides of an operator or CTRL-W multiply, with the
+	// original saturation limit. A register prefix also retains opcount.
+	if (cap->count0)
+	{
+	    if (cap->opcount >= 999999999L / cap->count0)
+		cap->count0 = 999999999L;
+	    else
+		cap->count0 *= cap->opcount;
+	}
+	else
+	    cap->count0 = cap->opcount;
+    }
+    // Retain the final count for the pending operator's next command.
+    cap->opcount = cap->count0;
+    cap->count1 = cap->count0 == 0 ? 1 : cap->count0;
+#ifdef FEAT_EVAL
+    if (toplevel && readbuf1_empty())
+	set_vcount(cap->count0, cap->count1, *set_prevcount);
+    if (cap->resumed)
+	save_vimvars(&normal_input_cont.saved_vv);
+#endif
+    return c;
+}
+
+/*
  * Get one or more additional characters for a normal command.
  * Return the updated command index (if changed).
  */
@@ -659,7 +721,8 @@ vim_normal_resume_validate(oparg_T *oap)
 normal_cmd_get_more_chars(
 	int	    idx_arg,
 	cmdarg_T    *cap,
-	int	    *need_flushbuf UNUSED)
+	int	    *need_flushbuf UNUSED,
+	int	    *suspended)
 {
     int		idx = idx_arg;
     int		c;
@@ -672,6 +735,7 @@ normal_cmd_get_more_chars(
     int		save_smd;	// saved value of p_smd
 #endif
     int		resumed_here = FALSE;   // this call resumes a suspension
+    int		owner_here = !normal_input_cont.active || cap->resumed;
 
     resumed_here = take_morechars_resume()
 			    && morechars_cont.phase != NORMAL_MORECHARS_NONE;
@@ -727,14 +791,14 @@ resume_nchar:
 	     * outer record.  Fall back to legacy blocking as documented
 	     * at the suspend block below; the outer resume re-arms this
 	     * arm via resumed_here. */
-	    if (!normal_input_cont.active || resumed_here)
+	    if (owner_here)
 	    {
 		(void)vim_input_take_yield_arm();
 		vim_input_arm_yield();
 	    }
 	    cap->nchar = plain_vgetc();
 	{
-	    int yielded_here = !vim_input_take_yield_arm();
+	    int yielded_here = owner_here && !vim_input_take_yield_arm();
 
 	    if (yielded_here
 		    && vim_input_request_is_waiting(&vim_cur_input_request))
@@ -745,6 +809,7 @@ resume_nchar:
 		 * so only the phase is recorded here. */
 		--no_mapping;
 		--allow_keys;
+		*suspended = TRUE;
 		if (morechars_cont.phase == NORMAL_MORECHARS_NONE
 			|| resumed_here)
 		    morechars_cont.phase = NORMAL_MORECHARS_NCHAR;
@@ -756,10 +821,10 @@ resume_nchar:
 	mouse_event_unref(cap->mouse_event);
 	cap->mouse_event = mouse_input_event;
 	*need_flushbuf |= normal_add_to_showcmd(cap->nchar,
-					resumed_here ? cap->oap : NULL);
+					cap->resumed ? cap->oap : NULL);
 	// showcmd's input peek can run GUI callbacks.  Authorize the completed
 	// NCHAR only after that work, before selecting an EXTRA read.
-	if (resumed_here)
+	if (cap->resumed)
 	{
 	    if (!normal_operator_buffer_valid(cap->oap))
 		goto morechars_declined;
@@ -834,14 +899,14 @@ resume_extra_setup:
 	}
 
 	/* Same nested-suspension guard as the NCHAR arm above. */
-	if (!normal_input_cont.active || resumed_here)
+	if (owner_here)
 	{
 	    (void)vim_input_take_yield_arm();
 	    vim_input_arm_yield();
 	}
 	*cp = plain_vgetc();
 	{
-	    int yielded_here = !vim_input_take_yield_arm();
+	    int yielded_here = owner_here && !vim_input_take_yield_arm();
 
 	    if (yielded_here
 		    && vim_input_request_is_waiting(&vim_cur_input_request))
@@ -856,6 +921,7 @@ resume_extra_setup:
 			);
 		--no_mapping;
 		--allow_keys;
+		*suspended = TRUE;
 		if (morechars_cont.phase == NORMAL_MORECHARS_NONE
 			|| resumed_here)
 		{
@@ -899,7 +965,7 @@ resume_extra_setup:
 #endif
 	State = MODE_NORMAL_BUSY;
 	*need_flushbuf |= normal_add_to_showcmd(*cp,
-					resumed_here ? cap->oap : NULL);
+					cap->resumed ? cap->oap : NULL);
 
 	if (!lit)
 	{
@@ -917,7 +983,7 @@ resume_extra_setup:
 		    // Guessing how to update showcmd here...
 		    del_from_showcmd(3);
 		    *need_flushbuf |= normal_add_to_showcmd(*cp,
-					resumed_here ? cap->oap : NULL);
+					cap->resumed ? cap->oap : NULL);
 		}
 	    }
 #endif
@@ -1124,18 +1190,19 @@ normal_cmd(
     int		set_prevcount = FALSE;
     int		save_did_cursorhold = did_cursorhold;
     int		did_resume_input = FALSE;   // this turn resumed a suspension
+    normal_count_phase_T resume_count_phase = NORMAL_COUNT_NONE;
+    normal_count_phase_T count_phase = NORMAL_COUNT_NONE;
+    int		morechars_suspended = FALSE;
 #ifdef FEAT_EVAL
     int		did_visual_op = FALSE;
 #endif
 
     if (vim_normal_take_resume() && normal_input_cont.active)
     {
-	/* Resume turn: prelude state below was established before the
-	 * yield.  Restore the snapshot and jump to dispatch; the oap
-	 * pointer still designates persistent driver storage. */
+	/* Restore the established prelude and resume its count or suffix
+	 * read. The oap still designates this driver's persistent storage. */
 	ca = normal_input_cont.cap;
 	normal_mouse_hold(&ca);
-	idx = normal_input_cont.idx;
 	need_flushbuf = normal_input_cont.need_flushbuf;
 	old_col = normal_input_cont.old_col;
 	save_did_cursorhold = normal_input_cont.save_did_cursorhold;
@@ -1157,7 +1224,6 @@ normal_cmd(
 #endif
 	old_mapped_len = normal_input_cont.saved_old_mapped_len;
 	mapped_len = old_mapped_len;
-	morechars_resume_armed = TRUE;
 	did_resume_input = TRUE;
 	ca.resumed = TRUE;
 	/* From here the record is live dispatch state of the executing
@@ -1165,6 +1231,16 @@ normal_cmd(
 	 * alone until the command completes, re-suspends, or the
 	 * dispatch declines. */
 	normal_input_cont.executing = TRUE;
+	if (normal_input_cont.count_phase != NORMAL_COUNT_NONE)
+	{
+	    resume_count_phase = normal_input_cont.count_phase;
+	    ctrl_w = normal_input_cont.ctrl_w;
+	    set_prevcount = normal_input_cont.set_prevcount;
+	    c = NUL;
+	    goto resume_count;
+	}
+	idx = normal_input_cont.idx;
+	morechars_resume_armed = TRUE;
 	goto resume_dispatch;
     }
 
@@ -1283,8 +1359,22 @@ normal_cmd(
     need_flushbuf = add_to_showcmd(c);
 
     // Get the command count
-    c = normal_cmd_get_count(&ca, c, toplevel, set_prevcount, &ctrl_w,
-							&need_flushbuf);
+    mapped_len = old_mapped_len;
+    if (!normal_input_cont.active)
+	set_bufref(&normal_input_cont.op_bufref,
+				   oap->op_type == OP_NOP ? NULL : curbuf);
+resume_count:
+    c = normal_cmd_get_count(&ca, c, toplevel, &set_prevcount, &ctrl_w,
+				&need_flushbuf, resume_count_phase, &count_phase);
+    if (count_phase != NORMAL_COUNT_NONE)
+    {
+	idx = -1;
+	goto normal_suspended;
+    }
+    if (did_resume_input && !normal_operator_buffer_valid(oap))
+	goto normal_declined;
+    if (resume_count_phase != NORMAL_COUNT_NONE)
+	old_mapped_len = mapped_len;
     ca.mouse_event = is_mouse_key(c) ? mouse_input_event : NULL;
     ca.mouse_context = mouse_input_link;
     normal_mouse_hold(&ca);
@@ -1375,15 +1465,17 @@ resume_dispatch:
      * reinterpret it as a fresh command).  It may legitimately WAIT
      * again if the phase needs more input.  Fresh commands use legacy
      * eligibility. */
-    if (did_resume_input
+    if ((did_resume_input && resume_count_phase == NORMAL_COUNT_NONE)
 	    || normal_cmd_needs_more_chars(&ca, nv_cmds[idx].cmd_flags))
-	idx = normal_cmd_get_more_chars(idx, &ca, &need_flushbuf);
+	idx = normal_cmd_get_more_chars(idx, &ca, &need_flushbuf,
+							&morechars_suspended);
     if (did_resume_input && (normal_dispatch_declined
 				    || !normal_operator_buffer_valid(oap)))
 	goto normal_declined;
-    if (vim_input_request_is_waiting(&vim_cur_input_request))
+    if (morechars_suspended)
     {
-	/* Suspend: get_more_chars() persisted its own wait state above.
+normal_suspended:
+	/* The count or suffix helper returned this invocation's WAIT.
 	 * Bind this lower WAIT to the continuation and persist the
 	 * progressed command phase/prefix state.  Every suspend of the
 	 * resuming invocation updates the record (a second wait within
@@ -1397,9 +1489,15 @@ resume_dispatch:
 	    // Whether this record is created fresh or updates an
 	    // outstanding one, decided before active is set below.
 	    int fresh_record = !normal_input_cont.active;
+	    int first_dispatch = count_phase == NORMAL_COUNT_NONE
+		&& (fresh_record
+		    || normal_input_cont.count_phase != NORMAL_COUNT_NONE);
 
 	    normal_input_cont.active = TRUE;
 	    normal_input_cont.executing = FALSE;
+	    normal_input_cont.count_phase = count_phase;
+	    normal_input_cont.ctrl_w = ctrl_w;
+	    normal_input_cont.set_prevcount = set_prevcount;
 	    normal_mouse_release(&normal_input_cont.cap);
 	    normal_input_cont.cap = ca;
 	    normal_mouse_hold(&normal_input_cont.cap);
@@ -1411,16 +1509,25 @@ resume_dispatch:
 	    {
 		// These belong to the command whose prefix was consumed.
 		// Input progress must not replace them with callback state.
-		set_bufref(&normal_input_cont.op_bufref,
-			   oap->op_type == OP_NOP ? NULL : curbuf);
+		if (count_phase == NORMAL_COUNT_NONE)
+		    set_bufref(&normal_input_cont.op_bufref,
+			       oap->op_type == OP_NOP ? NULL : curbuf);
+		normal_input_cont.saved_old_mapped_len =
+		    count_phase == NORMAL_COUNT_NONE ? old_mapped_len : mapped_len;
+#ifdef FEAT_EVAL
+		if (count_phase == NORMAL_COUNT_NONE)
+		    save_vimvars(&normal_input_cont.saved_vv);
+#endif
+		set_bufref(&normal_input_cont.vis_bufref, NULL);
+	    }
+	    if (first_dispatch)
+	    {
+		// A bare count has no Visual or mouse branch commitment. Capture
+		// those only after its actual command prefix has been chosen.
 		normal_input_cont.mouse_click =
 		    (ca.cmdchar == '[' || ca.cmdchar == ']') && mouse_has_click();
 		normal_input_cont.mouse_owner = mouse_link_episode(ca.mouse_context);
 		mouse_episode_ref(normal_input_cont.mouse_owner);
-		normal_input_cont.saved_old_mapped_len = old_mapped_len;
-#ifdef FEAT_EVAL
-		save_vimvars(&normal_input_cont.saved_vv);
-#endif
 		// Commit the Visual buffer identity while it is live;
 		// never re-sampled afterwards.  Geometry is deliberately
 		// not captured: it stays live and mutable.
@@ -1477,8 +1584,6 @@ resume_dispatch:
 	     * phase exactly once.  The ESC consumed here is no longer
 	     * a lower WAIT; no EXEC is logged.  A later fresh suspend
 	     * saves fresh state. */
-	    normal_input_cont.active = FALSE;
-	    normal_input_cont.executing = FALSE;
 	    morechars_cont.phase = NORMAL_MORECHARS_NONE;
 	}
 	if (restart_edit == 0 && goto_im())
@@ -1591,12 +1696,6 @@ normal_declined:
 	// do_pending_operator().  Release it only after semantic consumption.
 	vim_exp_logf("EXP EXEC cmd=%d nchar=%d extra=%d",
 		ca.cmdchar, ca.nchar, ca.extra_char);
-	normal_input_cont.active = FALSE;
-	normal_input_cont.executing = FALSE;
-	normal_mouse_release(&normal_input_cont.cap);
-	mouse_episode_unref(normal_input_cont.mouse_owner);
-	normal_input_cont.mouse_owner = NULL;
-	morechars_cont.phase = NORMAL_MORECHARS_NONE;
     }
 
     // Wait for a moment when a message is displayed that will be overwritten
@@ -1697,6 +1796,8 @@ normal_end:
 
     // Save count before an operator for next time.
     opcount = ca.opcount;
+    if (did_resume_input)
+	vim_normal_discard_continuation();
     normal_mouse_release(&ca);
 }
 

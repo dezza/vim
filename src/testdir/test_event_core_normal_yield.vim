@@ -4813,3 +4813,377 @@ func Test_normal_yield_episode_fresh_drag()
     call s:MouseEpisodeBracket(command, 0)
   endfor
 endfunc
+
+" PR09 uses the same outer-turn proof and WAIT gates as the suffix tests.
+func s:CountStart(name, lines, setup, yielding = 1)
+  let stem = $'Xpr09_{a:name}_{getpid()}'
+  let test = #{stem: stem, log: $'{getcwd()}/{stem}.log',
+        \ out: $'{stem}.out', fields: $'{stem}.fields', cb: $'{getcwd()}/{stem}.cb'}
+  call writefile([], test.log)
+  call writefile([], test.out)
+  call writefile(a:lines, $'{stem}.txt')
+  call writefile(a:setup +
+        \ [$'noremap <F12> <Cmd>call writefile(map(readfile("{test.fields}"), {{_, expr -> string(eval(expr))}}), "{test.out}")<CR>'],
+        \ $'{stem}.vim')
+  let env = #{VIM_EXP_LOG: test.log}
+  if a:yielding
+    let env.VIM_EXP_NORMAL_YIELD = '1'
+  endif
+  let test.buf = RunVimInTerminal($'-n -S {stem}.vim {stem}.txt',
+        \ #{rows: 10, env: env})
+  return test
+endfunc
+
+func s:CountStop(test)
+  call StopVimInTerminal(a:test.buf)
+  for suffix in ['.log', '.out', '.cb', '.txt', '.vim', '.fields']
+    call delete($'{a:test.stem}{suffix}')
+  endfor
+endfunc
+
+func s:CountWait(test, count)
+  call WaitForAssert({-> assert_equal(a:count,
+        \ len(filter(readfile(a:test.log), 'v:val =~# "^EXP WAIT"')))})
+  call assert_equal(a:count, len(filter(readfile(a:test.log),
+        \ 'v:val ==# "EXP COUNTERS no_mapping=0 allow_keys=0"')))
+endfunc
+
+func s:CountExec(test, count)
+  call WaitForAssert({-> assert_equal(a:count,
+        \ len(filter(readfile(a:test.log), 'v:val =~# "^EXP EXEC"')))})
+endfunc
+
+func s:CountSnapshot(test, expressions)
+  call writefile(a:expressions, a:test.fields)
+  call writefile([], a:test.out)
+  call term_sendkeys(a:test.buf, "\<F12>")
+  call WaitForAssert({-> assert_true(!empty(readfile(a:test.out)))})
+  return readfile(a:test.out)
+endfunc
+
+func Test_normal_yield_pr09_count()
+  CheckRunVimInTerminal
+  let test = s:CountStart('digits', repeat(['abcde'], 20), [])
+  try
+    call term_sendkeys(test.buf, '1')
+    call s:CountWait(test, 1)
+    call term_sendkeys(test.buf, '2')
+    call s:CountWait(test, 2)
+    call term_sendkeys(test.buf, "\<Del>")
+    call s:CountWait(test, 3)
+    call assert_equal([], filter(readfile(test.log), 'v:val =~# "^EXP EXEC"'))
+    call term_sendkeys(test.buf, 'j')
+    call s:CountExec(test, 1)
+    call assert_equal(['2', '1'], s:CountSnapshot(test, ["line('.')", "col('.')"]))
+    call assert_equal([], filter(readfile(test.log), 'v:val =~# "^EXP ABANDON"'))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_count_then_motion()
+  CheckRunVimInTerminal
+  let test = s:CountStart('motion', ['abxcxdx'], [])
+  try
+    call term_sendkeys(test.buf, '2')
+    call s:CountWait(test, 1)
+    call term_sendkeys(test.buf, 'f')
+    call s:CountWait(test, 2)
+    call term_sendkeys(test.buf, 'x')
+    call s:CountExec(test, 1)
+    call assert_equal(['1', '5'], s:CountSnapshot(test, ["line('.')", "col('.')"]))
+    call assert_equal([], filter(readfile(test.log), 'v:val =~# "^EXP ABANDON"'))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_ctrl_w_counts()
+  CheckRunVimInTerminal
+  let test = s:CountStart('ctrlw', ['abcdef'],
+        \ ['vsplit', 'let g:width = winwidth(0)', 'nnoremap 3 :let g:bad = 1<CR>'])
+  try
+    call term_sendkeys(test.buf, '2')
+    call s:CountWait(test, 1)
+    call term_sendkeys(test.buf, "\<C-W>")
+    call s:CountWait(test, 2)
+    call term_sendkeys(test.buf, '3')
+    call s:CountWait(test, 3)
+    call term_sendkeys(test.buf, '>')
+    call s:CountExec(test, 1)
+    call assert_equal(['6', '0'],
+          \ s:CountSnapshot(test, ['winwidth(0) - g:width', "exists('g:bad')"]))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_zero_mapping_nested()
+  CheckRunVimInTerminal
+  CheckFeature timers
+  let test = s:CountStart('zero', repeat(['abcde'], 20),
+        \ ['let g:zero = 0', 'nnoremap 0 :let g:zero += 1<CR>'])
+  try
+    call term_sendkeys(test.buf, s:GateWaitKeys(test.log, test.cb, "execute('normal 0')"))
+    call term_sendkeys(test.buf, '1')
+    call s:CountWait(test, 1)
+    call WaitForAssert({-> assert_true(filereadable(test.cb))})
+    call term_sendkeys(test.buf, '0j')
+    call s:CountExec(test, 1)
+    call assert_equal(['11', '1'], s:CountSnapshot(test, ["line('.')", 'g:zero']))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_uncommitted_buffer_change()
+  CheckRunVimInTerminal
+  CheckFeature timers
+  let test = s:CountStart('buffer', repeat(['old'], 5), [])
+  try
+    call term_sendkeys(test.buf, s:GateWaitKeys(test.log, test.cb,
+          \ "enew | call setline(1, ['A', 'B', 'C', 'D', 'E']) | execute('normal! 2l')"))
+    call term_sendkeys(test.buf, '3')
+    call s:CountWait(test, 1)
+    call WaitForAssert({-> assert_true(filereadable(test.cb))})
+    call term_sendkeys(test.buf, 'j')
+    call s:CountExec(test, 1)
+    call assert_equal(['4', "'D'"], s:CountSnapshot(test, ["line('.')", "getline('.')"]))
+    call assert_equal([], filter(readfile(test.log), 'v:val =~# "^EXP ABANDON"'))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_operator_register()
+  CheckRunVimInTerminal
+  CheckFeature timers
+  let test = s:CountStart('operator', map(range(1, 10), {_, n -> string(n)}), [])
+  try
+    call term_sendkeys(test.buf, s:GateWaitKeys(test.log, test.cb, "execute('normal! 9l')"))
+    call term_sendkeys(test.buf, '"a2')
+    call s:CountWait(test, 1)
+    call WaitForAssert({-> assert_true(filereadable(test.cb))})
+    call term_sendkeys(test.buf, 'd2')
+    call s:CountWait(test, 2)
+    call term_sendkeys(test.buf, 'j')
+    call s:CountExec(test, 2)
+    call assert_equal(["'6'", "['1', '2', '3', '4', '5']"],
+          \ s:CountSnapshot(test, ["getline(1)", "getreg('a', 1, 1)"]))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_operator_invalidation()
+  CheckRunVimInTerminal
+  CheckFeature timers
+  let test = s:CountStart('invalid', ['old', 'old', 'old'], [])
+  try
+    call term_sendkeys(test.buf, s:GateWaitKeys(test.log, test.cb,
+          \ "enew | call setline(1, 'ABCDE') | call feedkeys('x', 'nt')"))
+    call term_sendkeys(test.buf, 'd3')
+    call s:CountWait(test, 1)
+    call WaitForAssert({-> assert_true(filereadable(test.cb))})
+    call WaitForAssert({-> assert_equal(1,
+          \ len(filter(readfile(test.log), 'v:val =~# "^EXP ABANDON"')))})
+    call assert_equal(["'BCDE'"], s:CountSnapshot(test, ["getline(1)"]))
+    call assert_equal([], filter(readfile(test.log), 'v:val =~# "^EXP EXEC"'))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_cancel_reuse()
+  CheckRunVimInTerminal
+  let test = s:CountStart('cancel', ['abxcxdx'], [])
+  try
+    call term_sendkeys(test.buf, '3')
+    call s:CountWait(test, 1)
+    " Disambiguate ESC from terminal prefixes; finite timeout work is PR10.
+    call term_sendkeys(test.buf, "\<Esc>\<C-G>")
+    call s:CountExec(test, 1)
+    call term_sendkeys(test.buf, '2')
+    call s:CountWait(test, 2)
+    call term_sendkeys(test.buf, 'f')
+    call s:CountWait(test, 3)
+    call term_sendkeys(test.buf, 'x')
+    call s:CountExec(test, 2)
+    call assert_equal(['5'], s:CountSnapshot(test, ["col('.')"]))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_ordinary_count()
+  CheckRunVimInTerminal
+  for yielding in [0, 1]
+    let test = s:CountStart($'ordinary_{yielding}', repeat(['abcde'], 5), [], yielding)
+    try
+      call term_sendkeys(test.buf, '3j')
+      call assert_equal(['4'], s:CountSnapshot(test, ["line('.')"]))
+      call assert_equal([], filter(readfile(test.log), 'v:val =~# "^EXP WAIT"'))
+    finally
+      call s:CountStop(test)
+    endtry
+  endfor
+endfunc
+
+func Test_normal_yield_pr09_mapping_context()
+  CheckRunVimInTerminal
+  CheckFeature timers
+  let setup =<< trim END
+    let g:starts = 0
+    func CountPrefix()
+      let g:starts += 1
+      return '2'
+    endfunc
+    func CountMotion()
+      let g:observed = [v:count, v:count1]
+      return 'j'
+    endfunc
+    nnoremap <expr> Q CountPrefix()
+    nnoremap <expr> <F2> CountMotion()
+  END
+  let test = s:CountStart('mapping', repeat(['abcdefghij'], 5), setup)
+  try
+    call term_sendkeys(test.buf, s:GateWaitKeys(test.log, test.cb, "execute('normal! 4l')"))
+    call term_sendkeys(test.buf, 'Q')
+    call s:CountWait(test, 1)
+    call WaitForAssert({-> assert_true(filereadable(test.cb))})
+    call term_sendkeys(test.buf, "\<F2>")
+    call s:CountExec(test, 1)
+    call assert_equal(['3', '5', '1', '[2, 2]'],
+          \ s:CountSnapshot(test, ["line('.')", "col('.')", 'g:starts', 'g:observed']))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_mouse_provenance()
+  CheckRunVimInTerminal
+  CheckFeature timers
+  let setup =<< trim END
+    set mouse=a mousemodel=extend mousetime=0
+    let g:press = "\<LeftMouse>"
+    let g:drag = "\<LeftDrag>"
+    call test_setmouse(1, 1)
+    execute 'normal!' g:press
+    func CountMouseReceipt()
+      if v:char == g:drag
+        let g:receipt = [test_getvalue('mouse_input_episode'), test_getvalue('mouse_input_episode_state')]
+      endif
+    endfunc
+    autocmd KeyInputPre * call CountMouseReceipt()
+  END
+  for old in [0, 1]
+    let test = s:CountStart($'mouse_{old}', ['abcdefghij'], setup)
+    let mutation = old ? "call feedkeys(g:drag, 'nt') | " : ''
+    let mutation .= "call test_setmouse(1, 1) | execute(printf('normal! %s', g:press))"
+          \ . " | let g:fresh = test_getvalue('mouse_accepted_episode')"
+          \ . " | call test_setmouse(1, 5)"
+    if !old
+      let mutation .= " | call feedkeys(g:drag, 'nt')"
+    endif
+    try
+      call term_sendkeys(test.buf, s:GateWaitKeys(test.log, test.cb, mutation))
+      call term_sendkeys(test.buf, '3')
+      call s:CountWait(test, 1)
+      call WaitForAssert({-> assert_true(filereadable(test.cb))})
+      call s:CountExec(test, 1)
+      call assert_equal([old ? '1' : '5', '1'], s:CountSnapshot(test,
+            \ ["col('.')", "test_getvalue('mouse_accepted_episode') == g:fresh"]))
+      call assert_equal(['1', '1'], s:CountSnapshot(test,
+            \ [old ? 'g:receipt[0] != g:fresh' : 'g:receipt[0] == g:fresh',
+            \ old ? 'index([-1, 2], g:receipt[1]) >= 0' : 'g:receipt[1] == 1']))
+    finally
+      call s:CountStop(test)
+    endtry
+  endfor
+endfunc
+
+func Test_normal_yield_pr09_count_suffix_invalidation()
+  CheckRunVimInTerminal
+  CheckFeature timers
+  CheckFeature multi_byte
+  let setup =<< trim END
+    set encoding=utf-8
+    let &langmap = 'éf'
+    func SwitchCountSuffix(timer)
+      if len(filter(readfile(g:count_log), 'v:val =~# "^EXP RESUME"')) == 1
+        enew!
+        call setline(1, 'ABC')
+        call writefile(['CB'], g:count_cb)
+      else
+        call timer_start(20, function('SwitchCountSuffix'))
+      endif
+    endfunc
+  END
+  let test = s:CountStart('suffix_invalid', ['old text'], setup)
+  try
+    call term_sendkeys(test.buf,
+          \ $":let g:count_log = '{test.log}' | let g:count_cb = '{test.cb}' | call timer_start(20, function('SwitchCountSuffix'))\<CR>")
+    call term_sendkeys(test.buf, 'd2')
+    call s:CountWait(test, 1)
+    " Split the final command key inside the count reader's resumed vgetc.
+    " The timer runs without KeyInputPre's textlock.  The dead operator must
+    " be rejected before the translated f can select its suffix reader.
+    let channel = job_getchannel(term_getjob(test.buf))
+    call ch_sendraw(channel, "\xc3")
+    call WaitForAssert({-> assert_true(filereadable(test.cb))})
+    call ch_sendraw(channel, "\xa9xx")
+    call WaitForAssert({-> assert_equal(1,
+          \ len(filter(readfile(test.log), 'v:val =~# "^EXP ABANDON"')))})
+    call assert_equal(["'C'"], s:CountSnapshot(test, ["getline(1)"]))
+    call assert_equal([], filter(readfile(test.log), 'v:val =~# "^EXP EXEC"'))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_operator_count()
+  CheckRunVimInTerminal
+  CheckFeature timers
+  let test = s:CountStart('operator_count', ['one two three four'], [])
+  try
+    call term_sendkeys(test.buf,
+          \ s:GateWaitKeys(test.log, test.cb, 'let g:pr09_count_callback = 1'))
+    call term_sendkeys(test.buf, 'd2')
+    call s:CountWait(test, 1)
+    call WaitForAssert({-> assert_true(filereadable(test.cb))})
+    call term_sendkeys(test.buf, 'w')
+    call s:CountExec(test, 1)
+    call assert_equal(["'three four'", '1'], s:CountSnapshot(test,
+          \ ["getline(1)", 'g:pr09_count_callback']))
+    call assert_equal([], filter(readfile(test.log), 'v:val =~# "^EXP ABANDON"'))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
+
+func Test_normal_yield_pr09_first_read_nested()
+  CheckRunVimInTerminal
+  CheckFeature xim
+  let setup =<< trim END
+    let g:queried = 0
+    func CountStatus()
+      if v:count == 2 && !g:queried
+        let g:queried = 1
+        normal! 4l
+      endif
+      return 0
+    endfunc
+    set imstatusfunc=CountStatus
+  END
+  let test = s:CountStart('first_nested', repeat(['abcdefghij'], 5), setup)
+  try
+    call term_sendkeys(test.buf, '2')
+    call s:CountWait(test, 1)
+    call term_sendkeys(test.buf, 'j')
+    call s:CountExec(test, 1)
+    call assert_equal(['3', '5', '1'],
+          \ s:CountSnapshot(test, ["line('.')", "col('.')", 'g:queried']))
+  finally
+    call s:CountStop(test)
+  endtry
+endfunc
