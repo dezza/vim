@@ -168,6 +168,96 @@ func Test_normal_yield_cancel_reuse()
   call delete('.Xexp_cancel_in_' .. getpid() .. '.txt.swp')
 endfunc
 
+" A partial mapping waits with a finite absolute deadline. Count reads
+" allow mappings, so with "xb" mapped, "1x" suspends the count wait with
+" WAIT(deadline=ABSOLUTE); when nothing else arrives the resume applies
+" mapping-timeout semantics and the literal 'x' deletes one character.
+func Test_normal_yield_mapping_timeout()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_map.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb', 'ccc'], 'Xexp_map_in.txt')
+  call delete('Xexp_map_out.txt')
+  call delete('.Xexp_map_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_map_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, ":set timeoutlen=250\<CR>")
+  call TermWait(buf, 200)
+  call term_sendkeys(buf, ":nmap xb j\<CR>")
+  call TermWait(buf, 200)
+
+  call term_sendkeys(buf, '1x')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call assert_match('^EXP WAIT deadline=2$', readfile(log)[0])
+
+  " No second key: the outer wait expires, the resume times the mapping
+  " out and uses the literal 'x'.
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP EXEC"')) == 1)})
+  call assert_match('^EXP EXEC .*cmd=120 nchar=0 extra=0$',
+        \ readfile(log)[-1])
+  call term_sendkeys(buf, ":w! Xexp_map_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_map_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['aa', 'bbb', 'ccc'], readfile('Xexp_map_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_map_in.txt')
+  call delete('Xexp_map_out.txt')
+  call delete('.Xexp_map_in.txt.swp')
+endfunc
+
+" Resuming before the mapping deadline completes the mapping instead of
+" timing out: "1x" suspends, fast 'b' resumes with the mapped 'j', so the
+" cursor moves down one line and the buffer is unchanged.
+func Test_normal_yield_mapping_complete()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_map2.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb', 'ccc'], 'Xexp_map2_in.txt')
+  call delete('Xexp_map2_pos.txt')
+  call delete('.Xexp_map2_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_map2_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, ":set timeoutlen=250\<CR>")
+  call TermWait(buf, 200)
+  call term_sendkeys(buf, ":nmap xb j\<CR>")
+  call TermWait(buf, 200)
+
+  call term_sendkeys(buf, '1x')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call assert_match('^EXP WAIT deadline=2$', readfile(log)[0])
+
+  call term_sendkeys(buf, 'b')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP EXEC"')) == 1)})
+  call assert_match('^EXP EXEC .*cmd=106 nchar=0 extra=0$',
+        \ readfile(log)[-1])
+  call term_sendkeys(buf, ":call writefile([string(line('.')) . ':' . string(col('.'))], 'Xexp_map2_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_map2_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['2:1'], readfile('Xexp_map2_pos.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_map2_in.txt')
+  call delete('Xexp_map2_pos.txt')
+  call delete('.Xexp_map2_in.txt.swp')
+endfunc
+
 func Test_normal_yield_disabled_legacy()
   CheckRunVimInTerminal
 
@@ -5186,4 +5276,60 @@ func Test_normal_yield_pr09_first_read_nested()
   finally
     call s:CountStop(test)
   endtry
+endfunc
+" C4 regression: a zero mapping/keycode timeout is already-expired
+" finite work, not a wait.  A mapping prefix inside the armed COUNT
+" digit read with timeoutlen=0 must apply the timeout synchronously:
+" the count then suspends once (INFINITE, legitimately) for the next
+" digit.  Before the fix the IMMEDIATE deadline never counted as
+" expired, so the prefix read suspended and re-suspended in a WAIT
+" loop, and the WAIT count grows without bound.
+func Test_normal_yield_zero_mapping_timeout()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ztmo.log'
+  call delete(log)
+  call writefile(['aaaaa', 'bbbbb', 'ccccc', 'ddddd', 'eeeee'],
+        \ 'Xexp_ztmo_in.txt')
+  call delete('Xexp_ztmo_pos.txt')
+  call delete('.Xexp_ztmo_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ztmo_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, ":nnoremap xb j\<CR>")
+  call term_sendkeys(buf, ":set timeout timeoutlen=0\<CR>")
+  call term_sendkeys(buf, ":call writefile(['ready'], 'Xexp_ztmo_ready.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ztmo_ready.txt'))})
+  call delete('Xexp_ztmo_ready.txt')
+  call delete(log)
+
+  " '3x' together on a fresh turn: '3' counts, then 'x' (a mapping
+  " prefix with its continuation absent) times out at once, ending the
+  " count; 3x deletes three characters, all synchronously, no WAIT.
+  " Pre-fix the IMMEDIATE deadline never expired: the prefix read
+  " suspended, and every immediate empty wakeup re-suspended it, an
+  " unbounded WAIT loop that never executes.
+  call term_sendkeys(buf, '3x')
+  call TermWait(buf, 500)
+  call WaitForAssert({-> assert_match('^aa$', term_getline(buf, 1))})
+  if filereadable(log)
+    call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP WAIT"'))
+  endif
+
+  call term_sendkeys(buf, ":w! Xexp_ztmo_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ztmo_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['aa', 'bbbbb', 'ccccc', 'ddddd', 'eeeee'],
+        \ readfile('Xexp_ztmo_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ztmo_in.txt')
+  call delete('Xexp_ztmo_out.txt')
+  call delete('Xexp_ztmo_ready.txt')
+  call delete('.Xexp_ztmo_in.txt.swp')
 endfunc

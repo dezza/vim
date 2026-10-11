@@ -5728,6 +5728,8 @@ vgetorpeek(int advance, int may_yield)
 		long	wait_time;
 		int	keylen = 0;
 		int	showcmd_idx;
+		int	wait_expired = FALSE;   // resumed finite wait past
+						// its absolute deadline
 		check_end_reg_executing(advance);
 		/*
 		 * ui_breakcheck() is slow, don't use it too often when
@@ -6104,7 +6106,34 @@ vgetorpeek(int advance, int may_yield)
 					    &input_wait);
 		    wait_time = input_wait.wait_ms;
 
-		    if (may_yield
+		    /* An already-expired finite wait must never yield (which
+		     * would restart it): fall through with no wait so the
+		     * existing timeout path below applies once.  For a
+		     * resumed request this is a past deadline (absolute) or
+		     * an immediate (zero-timeout) deadline carried across
+		     * the yield; for a fresh read it is an immediate
+		     * deadline (zero mapping/keycode timeout), which stays
+		     * fully synchronous.  Infinite waits never expire;
+		     * they report -1, never <= 0. */
+		    if (vim_input_request_is_waiting(&vim_cur_input_request))
+			wait_expired = resumed_request
+			    && vim_cur_input_request.deadline.kind
+						!= VIM_DEADLINE_INFINITE
+			    && vim_deadline_time_left(
+						vim_loop_monotonic_clock(),
+						vim_cur_input_request.deadline)
+								    <= 0;
+		    else
+			wait_expired = input_wait.deadline.kind
+						!= VIM_DEADLINE_INFINITE
+			    && vim_deadline_time_left(
+						vim_loop_monotonic_clock(),
+						input_wait.deadline) <= 0;
+		    if (wait_expired)
+			wait_time = 0;
+
+		    if (!wait_expired
+			    && may_yield
 			    && vim_input_yield_allowed()
 			    && vgetc_busy == 1
 			    && !got_typeahead
