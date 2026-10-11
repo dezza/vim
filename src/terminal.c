@@ -3162,7 +3162,8 @@ terminal_loop(int blocking)
 		// stuff buffer KeyStuffed is set and 'langmap' won't be used.
 		buf[0] = Ctrl_W;
 		buf[special_to_buf(c, mod_mask, FALSE, buf + 1) + 1] = NUL;
-		ins_typebuf(buf, REMAP_NONE, 0, TRUE, FALSE);
+		ins_typebuf_provenance(buf, REMAP_NONE, 0, TRUE, FALSE,
+						mouse_input_link, mouse_input_event);
 		ret = OK;
 		goto theend;
 	    }

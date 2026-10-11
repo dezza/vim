@@ -1,4 +1,4 @@
-*testing.txt*	For Vim version 9.2.  Last change: 2026 Apr 06
+*testing.txt*	For Vim version 9.2.  Last change: 2026 Oct 11
 
 
 		  VIM REFERENCE MANUAL	  by Bram Moolenaar
@@ -87,11 +87,59 @@ test_getvalue({name})					*test_getvalue()*
 		Get the value of an internal variable.  These values for
 		{name} are supported:
 			need_fileinfo
+			typebuf_owner		current owner test ID
+			typebuf_owner_refs	current owner reference count
+			typebuf_owners		owner count, including initial
+			typebuf_held_closed	retained test owner is closed
+			typebuf_held_buflen	retained owner buffer capacity
+			input_bytes		normalized typeahead bytes
+			input_origins		per-byte [first, last, identity]
+			input_spent		per-byte decoder-spent flags
+			input_flags		per-byte mapping flags
+			input_maplen		mapped-prefix length
+			input_change		typeahead change counter
+			mouse_carriers		live carrier count
+			mouse_carrier		retained carrier dictionary
+			mouse_decode_result	last test decode/prepare result
+			mouse_decodes		stateful mouse decoder call count
+			mouse_publications	committed publication count
+			mouse_episodes		live episode count
+			mouse_events		live logical event count
+			mouse_links		live capture dependency count
+			mouse_input_episode	current logical episode ID, or zero
+			mouse_input_episode_state episode state, or -1
+			mouse_input_provenance	unknown (0), orphan (1), episode (2)
+			mouse_accepted_episode	semantically accepted episode ID
+		The held-owner values are -1 when no test owner is retained.
+		An origin's first/last are inclusive native source positions;
+		zero denotes unknown ancestry.  Identity is a separate storage
+		identity.  The carrier dictionary includes coverage, consumed,
+		incomplete, survivor, complete, malformed, damaged, dropped,
+		owner, result_capacity and packets.  Cached results add state,
+		disposition, result_valid, result_len, result, key, modifiers,
+		row, col, button, clicks, is_click, is_drag, is_release and refs.
+		Episode binding adds episode and episode_state.  Episode states
+		are PENDING (0), ACCEPTED (1) and RETIRED (2).  IDs are diagnostic
+		values; retained episode objects provide identity and lifetime.
+		The refs count excludes the inspection reference.  States are
+		RAW (0), DECODED_READY (1), PUBLISHED (2) and DISCARDED (3).
+		Dispositions are uninterpreted (0), canceled decoded (1) and
+		delivered (2).  Coverage describes the current owned byte view;
+		consumed retains the original raw span.  Packets are lists of
+		[start, length, first, last, identity].  Survivor is the packet
+		index, or -1 for an incomplete decode.  Result is the exact
+		encoded cache, including modifiers; result_valid distinguishes
+		a cached empty result from unused reserved storage.
+
+		Cached output is materialized before mapping or byte reads.
+		Failed realization retains DECODED_READY and terminates the
+		current read: peeks return zero, consuming reads return Cancel.
+		A later read can realize the same cache without decoding again.
 
 		Can also be used as a |method|: >
 			GetName()->test_getvalue()
 <
-		Return type: |Number|
+		Return type: |Number|, |String|, |List| or |Dict|
 
 						*test_gui_event()*
 test_gui_event({event}, {args})
@@ -413,6 +461,48 @@ test_override({name}, {val})				*test_override()*
 					syntax "contains"/cluster lists.
 		term_props   reset all terminal properties when the version
 			     string is detected.
+		typebuf_owner_ref  retain the current typeahead owner for testing;
+				  zero releases the retained reference.
+		typebuf_prepare_flush  flush mapped typeahead once during owner
+				      preparation; emulate recovery mutation.
+		input_read   poll typed input through the outer-reader admission.
+		input_delete delete {val} bytes from the typeahead prefix.
+		input_delete_at  delete one byte at offset {val}.
+		input_undo   return {val} prefix bytes to the UI undo buffer.
+		typebuf_filled  temporarily set the asynchronous typeahead-filled
+			     indicator; zero restores its saved value.
+		input_conversion  make test_feedinput() use Latin1 to UTF-8 (1),
+			     UTF-8 to Latin1 (2), or Latin2 to UTF-8 (3).  Zero
+			     disables conversion and discards converter carryover.
+		input_native  admit test_feedinput() bytes directly as normalized
+			     native input, remappable (1) or non-remappable (2).
+		input_untracked  insert byte {val} as typed input with no captured
+			     mouse provenance.
+		mouse_carrier_hold  retain the next prepared mouse carrier;
+			     zero releases it.
+		mouse_prepare  reserve a carrier at typeahead offset {val}.
+		mouse_decode  check terminal codes through offset {val}.
+		mouse_cache_only  retain the next decoded result for explicit
+			     publication or reader normalization.
+		mouse_publish  realize the retained test carrier.
+		mouse_publish_force  force private publication allocations.
+		mouse_publish_flush  flush mapped input once during publication
+			     preparation, after allocations and before validation.
+		mouse_publish_callback  call NativePublishCallback() once at the
+			     same preparation boundary, with recursive reads enabled.
+		mouse_term8  use the two-byte xterm mouse leader CSI M; zero
+			     restores the configured mouse termcodes.
+		mouse_reset  reset held-button state using the normal reset.
+		mouse_unget  unget the current logical mouse event with provenance.
+		mouse_stuff  restuff that event, preserving its identity.
+		mouse_stuff_drag  stuff RightDrag from the current input context.
+		mouse_dispatch  dispatch the current event through do_mouse().
+		mouse_capture  set capture lineage to orphan (1) or unknown (0),
+			     without retiring the semantically accepted episode.
+		mouse_prepare_flush  flush mapped typeahead once during carrier
+			     preparation; emulate recovery mutation.
+		mouse_prepare_term  clear 'ttymouse' once during carrier
+			     preparation; emulate a changed terminal-code table.
 		ui_delay     time in msec to use in ui_delay(); overrules a
 			     wait time of up to 3 seconds for messages.
 		unreachable  no error for code after `:throw` and `:return`.

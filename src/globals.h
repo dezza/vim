@@ -1561,11 +1561,23 @@ EXTERN int	RedrawingDisabled INIT(= 0);
 EXTERN int	readonlymode INIT(= FALSE); // Set to TRUE for "view"
 EXTERN int	recoverymode INIT(= FALSE); // Set to TRUE for "-r" option
 
-EXTERN typebuf_T typebuf		// typeahead buffer
+EXTERN typebuf_owner_T initial_typebuf_owner
 #ifdef DO_INIT
-		    = {NULL, NULL, 0, 0, 0, 0, 0, 0, 0}
+		    = {{NULL, NULL, 0, 0, 0, 0, 0, 0, 0}, 1, false
+# ifdef FEAT_EVAL
+			, 0
+# endif
+			, NULL, NULL
+		      }
 #endif
 		    ;
+EXTERN typebuf_owner_T *typebuf_owner INIT(= &initial_typebuf_owner);
+EXTERN mouse_event_T *mouse_input_event INIT(= NULL);
+EXTERN mouse_link_T *mouse_input_link INIT(= NULL);
+#define typebuf (typebuf_owner->tbo_typebuf)
+#ifdef FEAT_EVAL
+EXTERN int typebuf_owner_count INIT(= 1);
+#endif
 // Flag used to indicate that vgetorpeek() returned a char like Esc when the
 // :normal argument was exhausted.
 EXTERN int	typebuf_was_empty INIT(= FALSE);
@@ -2017,6 +2029,22 @@ EXTERN int  disable_vterm_title_for_testing INIT(= FALSE);
 EXTERN long override_sysinfo_uptime INIT(= -1);
 EXTERN int  override_autoload INIT(= FALSE);
 EXTERN int  override_defcompile INIT(= FALSE);
+EXTERN int  typebuf_prepare_flush_for_testing INIT(= FALSE);
+EXTERN typebuf_owner_T *typebuf_owner_for_testing INIT(= NULL);
+EXTERN mouse_carrier_T *mouse_carrier_for_testing INIT(= NULL);
+EXTERN int mouse_carrier_hold_for_testing INIT(= FALSE);
+EXTERN int mouse_prepare_flush_for_testing INIT(= FALSE);
+EXTERN int mouse_prepare_term_for_testing INIT(= FALSE);
+EXTERN int mouse_carrier_count INIT(= 0);
+EXTERN int mouse_publish_force_for_testing INIT(= FALSE);
+EXTERN int mouse_publish_flush_for_testing INIT(= FALSE);
+EXTERN int mouse_publish_callback_for_testing INIT(= FALSE);
+EXTERN int mouse_cache_only_for_testing INIT(= FALSE);
+EXTERN int mouse_decode_count INIT(= 0);
+EXTERN int mouse_publish_count INIT(= 0);
+EXTERN int mouse_episode_count INIT(= 0);
+EXTERN int mouse_event_count INIT(= 0);
+EXTERN int mouse_link_count INIT(= 0);
 EXTERN int  ml_get_alloc_lines INIT(= FALSE);
 EXTERN int  ignore_unreachable_code_for_testing INIT(= FALSE);
 

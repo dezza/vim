@@ -110,7 +110,6 @@ vim_input_request_clear(vim_input_request_T *request)
     request->mapdepth = 0;
     request->mode_deleted = FALSE;
     request->shape_changed = FALSE;
-    request->owner = VIM_INPUT_OWNER_NONE;
 }
 
     int

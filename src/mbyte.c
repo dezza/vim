@@ -5427,14 +5427,39 @@ convert_input_safe(
     char_u	**restp,
     int		*restlenp)
 {
+    return convert_input_safe_origins(ptr, len, maxlen, restp, restlenp,
+							    NULL, NULL, NULL);
+}
+
+static char_u *string_convert_mapped(vimconv_T *vcp, char_u *ptr, int *lenp,
+	int *unconvlenp, input_origin_T *origins, input_origin_T *converted,
+	int capacity);
+
+    int
+convert_input_safe_origins(
+    char_u *ptr,
+    int len,
+    int maxlen,
+    char_u **restp,
+    int *restlenp,
+    input_origin_T *origins,
+    input_origin_T *rest_origins,
+    input_origin_T *converted)
+{
     char_u	*d;
     int		dlen = len;
     int		unconvertlen = 0;
 
-    d = string_convert_ext(&input_conv, ptr, &dlen,
-					restp == NULL ? NULL : &unconvertlen);
+    if (converted != NULL)
+	input_origin_unknown(converted, maxlen);
+    d = string_convert_mapped(&input_conv, ptr, &dlen,
+	    restp == NULL ? NULL : &unconvertlen, origins, converted, maxlen);
     if (d == NULL)
+	{
+	if (converted != NULL)
+	    input_origins_unref(converted, maxlen, false);
 	return dlen;
+	}
 
     if (dlen <= maxlen)
     {
@@ -5445,13 +5470,28 @@ convert_input_safe(
 	    if (*restp != NULL)
 		mch_memmove(*restp, ptr + len - unconvertlen, unconvertlen);
 	    *restlenp = unconvertlen;
+	    if (rest_origins != NULL && *restp != NULL)
+	    {
+		mch_memmove(rest_origins, origins + len - unconvertlen,
+					unconvertlen * sizeof(input_origin_T));
+		input_origins_ref(rest_origins, unconvertlen);
+	    }
 	}
 	mch_memmove(ptr, d, dlen);
+	if (origins != NULL)
+	{
+	    input_origins_unref(origins, len, false);
+	    mch_memmove(origins, converted, dlen * sizeof(input_origin_T));
+	}
     }
     else
+	{
+	if (converted != NULL)
+	    input_origins_unref(converted, maxlen, false);
 	// result is too long, keep the unconverted text (the caller must
 	// have done something wrong!)
 	dlen = len;
+	}
     vim_free(d);
     return dlen;
 }
@@ -5484,6 +5524,39 @@ string_convert_ext(
     int		*lenp,
     int		*unconvlenp)
 {
+    return string_convert_mapped(vcp, ptr, lenp, unconvlenp, NULL, NULL, 0);
+}
+
+/* Built-in converters supply correspondence; external results stay unknown. */
+    static void
+conversion_origin(input_origin_T *origins, input_origin_T *converted,
+	int capacity, int source, int source_len, int output, int output_len)
+{
+    input_origin_T span;
+    int i;
+
+    if (converted == NULL)
+	return;
+    span = input_origin_span(origins + source, source_len);
+    span.mouse_link = origins[source + source_len - 1].mouse_link;
+    for (i = output; i < output + output_len && i < capacity; ++i)
+    {
+	span.identity = converted[i].identity;
+	converted[i] = span;
+	input_origin_ref(&converted[i]);
+    }
+}
+
+    static char_u *
+string_convert_mapped(
+    vimconv_T *vcp,
+    char_u *ptr,
+    int *lenp,
+    int *unconvlenp,
+    input_origin_T *origins,
+    input_origin_T *converted,
+    int capacity)
+{
     char_u	*retval = NULL;
     char_u	*d;
     int		len;
@@ -5507,6 +5580,7 @@ string_convert_ext(
 	    d = retval;
 	    for (i = 0; i < len; ++i)
 	    {
+		int output = (int)(d - retval);
 		c = ptr[i];
 		if (c < 0x80)
 		    *d++ = c;
@@ -5515,6 +5589,8 @@ string_convert_ext(
 		    *d++ = 0xc0 + ((unsigned)c >> 6);
 		    *d++ = 0x80 + (c & 0x3f);
 		}
+		conversion_origin(origins, converted, capacity, i, 1, output,
+						(int)(d - retval) - output);
 	    }
 	    *d = NUL;
 	    if (lenp != NULL)
@@ -5528,6 +5604,7 @@ string_convert_ext(
 	    d = retval;
 	    for (i = 0; i < len; ++i)
 	    {
+		int output = (int)(d - retval);
 		c = ptr[i];
 		switch (c)
 		{
@@ -5541,6 +5618,8 @@ string_convert_ext(
 		    case 0xbe: c = 0x0178; break;   // Y
 		}
 		d += utf_char2bytes(c, d);
+		conversion_origin(origins, converted, capacity, i, 1, output,
+						(int)(d - retval) - output);
 	    }
 	    *d = NUL;
 	    if (lenp != NULL)
@@ -5555,7 +5634,14 @@ string_convert_ext(
 	    d = retval;
 	    for (i = 0; i < len; ++i)
 	    {
+		int source = i;
+		int output = (int)(d - retval);
 		l = utf_ptr2len_len(ptr + i, len - i);
+		if (unconvlenp != NULL && l > len - i)
+		{
+		    *unconvlenp = len - i;
+		    break;
+		}
 		if (l == 0)
 		    *d++ = NUL;
 		else if (l == 1)
@@ -5617,6 +5703,8 @@ string_convert_ext(
 		    }
 		    i += l - 1;
 		}
+		conversion_origin(origins, converted, capacity, source,
+			l > 0 ? l : 1, output, (int)(d - retval) - output);
 	    }
 	    *d = NUL;
 	    if (lenp != NULL)

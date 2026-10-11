@@ -1082,12 +1082,248 @@ test_input_abandon_suspended(void)
     yield_harness_teardown();
 }
 
+    /*
+     * Resume validation must reject a turn that carries no Normal record
+     * to resume: with a clean state (no waiting lower WAIT) and, more
+     * pointedly, while the input layer holds a WAIT but the Normal
+     * continuation records were never created (missing-record).  The
+     * driver cancels on FALSE instead of dispatching a phantom read.
+     */
+    static void
+test_normal_resume_validate_missing(void)
+{
+    oparg_T oa;
+    int c;
+
+    vim_memset(&oa, 0, sizeof(oa));
+    oa.op_type = OP_NOP;
+
+    /* Clean state: nothing waiting, no records. */
+    yield_harness_setup();
+    assert(!vim_normal_continuation_active());
+    assert(!vim_normal_resume_validate(&oa));
+
+    /* Lower WAIT held but no Normal record was ever created: the
+     * missing-record case must not validate either. */
+    vim_input_set_yield_allowed(TRUE);
+    vim_input_arm_yield();
+    c = plain_vgetc();
+    assert(c == NUL);
+    assert(vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(!vim_normal_continuation_active());
+    assert(!vim_normal_resume_validate(&oa));
+
+    /* Abandon idles the request again; validation stays FALSE. */
+    vim_input_abandon_suspended();
+    vim_normal_discard_continuation();
+    assert(!vim_normal_resume_validate(&oa));
+
+    vim_input_set_yield_allowed(FALSE);
+    flush_buffers(FLUSH_MINIMAL);
+    yield_harness_teardown();
+}
+
+    /*
+     * bufref_valid() must never validate a dangling buffer pointer: the
+     * free-epoch fast path, the list-membership fallback with the buffer
+     * number, and the address-reuse trap are exercised deterministically
+     * by controlling the captured epoch and the list instead of relying
+     * on allocator luck.
+     */
+    static void
+test_bufref_free_epoch_and_reuse(void)
+{
+    buf_T *holder;
+    bufref_T ref;
+    buf_T *save_lastbuf;
+
+    holder = ALLOC_CLEAR_ONE(buf_T);
+    assert(holder != NULL);
+    holder->b_fnum = 42;
+    save_lastbuf = lastbuf;
+
+    /* No list membership: the epoch fast path validates. */
+    set_bufref(&ref, holder);
+    assert(ref.br_buf == holder);
+    assert(ref.br_fnum == 42);
+    assert(bufref_valid(&ref));
+
+    /* Advance the captured epoch behind the global one, as one
+     * intervening free_buffer() would: the fallback needs list
+     * membership now. */
+    ++ref.br_buf_free_count;
+    assert(!bufref_valid(&ref));
+
+    /* Same buffer still listed, number intact: validates. */
+    lastbuf = holder;
+    assert(bufref_valid(&ref));
+
+    /* Freed address reused by a different buffer: same pointer, listed,
+     * but the number no longer matches: must not validate. */
+    holder->b_fnum = 77;
+    assert(!bufref_valid(&ref));
+
+    /* No-dependency marker: NULL buffer, used by the continuation
+     * record while no operator is pending. */
+    set_bufref(&ref, NULL);
+    assert(ref.br_buf == NULL);
+
+    lastbuf = save_lastbuf;
+    vim_free(holder);
+}
+
+    /*
+     * The driver itself must refuse to dispatch when the records it
+     * would resume are missing: validator alone proves the predicate,
+     * this proves the turn cancels exactly once (EXP ABANDON) instead
+     * of running a phantom read, drops the pending operator/register
+     * plus finish_op, and falls through without RESUME or EXEC.
+     * noexmode short-circuits the fresh path before any dispatch so the
+     * test observes rejection deterministically against stub state.
+     */
+    static void
+test_driver_turn_resume_missing_records(void)
+{
+    vim_editor_driver_T driver;
+    int save_exmode;
+    long save_redrawing;
+    vim_editor_turn_result_T res;
+    FILE *fp;
+    char line[256];
+    int abandon = 0;
+    int resume = 0;
+    int exec = 0;
+    static const char logpath[] = "evcore_drvturn.log";
+
+    yield_harness_setup();
+    vim_editor_driver_init(&driver, FALSE, TRUE);
+    driver.oa.op_type = OP_DELETE;
+    driver.oa.regname = 'a';
+    driver.resuming = TRUE;
+    finish_op = TRUE;
+
+    assert(setenv("VIM_EXP_LOG", logpath, 1) == 0);
+    (void)remove(logpath);
+
+    save_exmode = exmode_active;
+    exmode_active = EXMODE_VIM;
+    /* Stub state has no screen or options: keep setcursor() a no-op. */
+    save_redrawing = RedrawingDisabled;
+    RedrawingDisabled = 1;
+    res = vim_editor_driver_turn(&driver);
+    RedrawingDisabled = save_redrawing;
+    exmode_active = save_exmode;
+
+    assert(res == VIM_EDITOR_DONE);
+    assert(!driver.resuming);
+    assert(driver.oa.op_type == OP_NOP);
+    assert(driver.oa.regname == NUL);
+    assert(!finish_op);
+
+    fp = fopen(logpath, "r");
+    assert(fp != NULL);
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+	if (strncmp(line, "EXP ABANDON", 11) == 0)
+	    ++abandon;
+	else if (strncmp(line, "EXP RESUME", 10) == 0)
+	    ++resume;
+	else if (strncmp(line, "EXP EXEC", 8) == 0)
+	    ++exec;
+    }
+    fclose(fp);
+    assert(abandon == 1 && resume == 0 && exec == 0);
+
+    unsetenv("VIM_EXP_LOG");
+    (void)remove(logpath);
+    vim_editor_driver_destroy(&driver);
+    flush_buffers(FLUSH_MINIMAL);
+    yield_harness_teardown();
+}
+
+    /*
+     * The driver must release an actually held lower WAIT when the
+     * records are invalid: same rejection as the missing-record case,
+     * but starting with the input layer holding a live suspended read.
+     * After the turn the request is idle again (its held busy count
+     * released), exactly one ABANDON is logged, and the pending
+     * operator is dropped without dispatch.
+     */
+    static void
+test_driver_turn_resume_releases_held_wait(void)
+{
+    vim_editor_driver_T driver;
+    int save_exmode;
+    long save_redrawing;
+    vim_editor_turn_result_T res;
+    FILE *fp;
+    char line[256];
+    int abandon = 0;
+    int resume = 0;
+    int exec = 0;
+    int c;
+    static const char logpath[] = "evcore_drvwait.log";
+
+    yield_harness_setup();
+    vim_editor_driver_init(&driver, FALSE, TRUE);
+    driver.oa.op_type = OP_DELETE;
+    driver.resuming = TRUE;
+
+    /* Hold a real lower WAIT with no Normal record behind it. */
+    vim_input_set_yield_allowed(TRUE);
+    vim_input_arm_yield();
+    c = plain_vgetc();
+    assert(c == NUL);
+    assert(vim_input_request_is_waiting(&vim_cur_input_request));
+
+    assert(setenv("VIM_EXP_LOG", logpath, 1) == 0);
+    (void)remove(logpath);
+
+    save_exmode = exmode_active;
+    exmode_active = EXMODE_VIM;
+    save_redrawing = RedrawingDisabled;
+    RedrawingDisabled = 1;
+    res = vim_editor_driver_turn(&driver);
+    RedrawingDisabled = save_redrawing;
+    exmode_active = save_exmode;
+
+    assert(res == VIM_EDITOR_DONE);
+    assert(!driver.resuming);
+    assert(!vim_input_request_is_waiting(&vim_cur_input_request));
+    assert(driver.oa.op_type == OP_NOP);
+
+    fp = fopen(logpath, "r");
+    assert(fp != NULL);
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+	if (strncmp(line, "EXP ABANDON", 11) == 0)
+	    ++abandon;
+	else if (strncmp(line, "EXP RESUME", 10) == 0)
+	    ++resume;
+	else if (strncmp(line, "EXP EXEC", 8) == 0)
+	    ++exec;
+    }
+    fclose(fp);
+    assert(abandon == 1 && resume == 0 && exec == 0);
+
+    unsetenv("VIM_EXP_LOG");
+    (void)remove(logpath);
+    vim_editor_driver_destroy(&driver);
+    vim_input_set_yield_allowed(FALSE);
+    flush_buffers(FLUSH_MINIMAL);
+    yield_harness_teardown();
+}
+
     int
 main(void)
 {
     test_input_yield_resume();
     test_input_nested_read_during_wait();
     test_input_abandon_suspended();
+    test_normal_resume_validate_missing();
+    test_bufref_free_epoch_and_reuse();
+    test_driver_turn_resume_missing_records();
+    test_driver_turn_resume_releases_held_wait();
     test_deadline_selection();
     test_empty_immediate_wait();
     test_ready_and_timeout();

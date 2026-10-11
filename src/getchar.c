@@ -37,9 +37,9 @@
 
 #define MINIMAL_SIZE 20			// minimal size for b_str
 
-static buffheader_T redobuff = {{NULL, 0, {NUL}}, NULL, 0, 0, FALSE};
-static buffheader_T old_redobuff = {{NULL, 0, {NUL}}, NULL, 0, 0, FALSE};
-static buffheader_T recordbuff = {{NULL, 0, {NUL}}, NULL, 0, 0, FALSE};
+static buffheader_T redobuff = {{NULL, 0, NULL, {NUL}}, NULL, 0, 0, FALSE};
+static buffheader_T old_redobuff = {{NULL, 0, NULL, {NUL}}, NULL, 0, 0, FALSE};
+static buffheader_T recordbuff = {{NULL, 0, NULL, {NUL}}, NULL, 0, 0, FALSE};
 
 static int typeahead_char = 0;		// typeahead char that's not flushed
 
@@ -93,6 +93,18 @@ static int	KeyNoremap = 0;	    // remapping flags
 #endif
 static char_u	typebuf_init[TYPELEN_INIT];	// initial typebuf.tb_buf
 static char_u	noremapbuf_init[TYPELEN_INIT];	// initial typebuf.tb_noremap
+static input_origin_T originbuf_init[TYPELEN_INIT];
+static bool typebuf_was_literal;
+static bool mouse_read_transfer;
+static mouse_event_T *mouse_byte_event;
+static mouse_link_T *mouse_byte_link;
+static mouse_event_T *mouse_stuff_event;
+static mouse_link_T *mouse_stuff_link;
+static mouse_event_T *mouse_record_event;
+static mouse_link_T *mouse_record_link;
+static mouse_event_T *mouse_record_pending_event;
+static mouse_link_T *mouse_record_pending_link;
+static mouse_string_T *recorded_mouse;
 
 static size_t	last_recorded_len = 0;	// number of last recorded chars
 
@@ -104,14 +116,446 @@ int		last_used_sid = -1;
 static int	read_readbuf(buffheader_T *buf, int advance);
 static void	init_typebuf(void);
 static void	may_sync_undo(void);
-static void	free_typebuf(void);
 static void	closescript(void);
 static void	updatescript(int c);
 static int	vgetorpeek(int advance, int may_yield);
 static int	inchar(char_u *buf, int maxlen, long wait_time);
+static int fix_input_buffer_origins(char_u *buf, int len, input_origin_T *origins);
+static void mouse_native_bind(mouse_carrier_T *carrier);
+static input_origin_T *mouse_plan(char_u *str, int len, mouse_link_T *capture,
+	mouse_event_T *transfer, bool native, input_origin_T *given);
+static void mouse_plan_free(input_origin_T *plan, int len);
 #ifdef FEAT_EVAL
 static int	do_key_input_pre(int c);
 #endif
+
+// Capture order is independent of semantic authorization and saved queues.
+static mouse_link_T mouse_orphan = {0, 0, true, false, MPR_ORPHAN, NULL, NULL, NULL, NULL};
+static mouse_link_T mouse_unknown = {0, 0, true, false, MPR_UNKNOWN, NULL, NULL, NULL, NULL};
+static mouse_link_T *mouse_frontier = &mouse_orphan;
+static mouse_link_T initial_mouse_links[512];
+static mouse_link_T *free_mouse_links;
+static size_t free_mouse_link_count;
+static bool mouse_links_initialized;
+
+typedef struct mouse_links_S
+{
+    struct mouse_links_S *next;
+    mouse_link_T links[1];
+} mouse_links_T;
+static mouse_links_T *mouse_link_blocks;
+
+    void
+mouse_link_ref(mouse_link_T *link)
+{
+    if (link != NULL && link != &mouse_orphan && link != &mouse_unknown)
+	++link->refs;
+}
+
+    void
+mouse_link_unref(mouse_link_T *link)
+{
+    while (link != NULL && link != &mouse_orphan && link != &mouse_unknown
+	    && --link->refs == 0)
+    {
+	mouse_link_T *parent = link->parent;
+	if (parent != NULL && parent->child == link)
+	    parent->child = NULL;
+	mouse_episode_unref(link->episode);
+	vim_memset(link, 0, sizeof(*link));
+	link->free_next = free_mouse_links;
+	free_mouse_links = link;
+	++free_mouse_link_count;
+#ifdef FEAT_EVAL
+	--mouse_link_count;
+#endif
+	link = parent;
+    }
+}
+
+    static void
+mouse_links_add(mouse_link_T *links, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+	links[i].free_next = free_mouse_links;
+	free_mouse_links = &links[i];
+	++free_mouse_link_count;
+    }
+}
+
+    int
+mouse_input_prepare(size_t count)
+{
+    if (!mouse_links_initialized)
+    {
+	mouse_links_initialized = true;
+	mouse_links_add(initial_mouse_links, 512);
+    }
+    for (int attempt = 0; free_mouse_link_count < count && attempt < 2; ++attempt)
+    {
+	size_t needed = count - free_mouse_link_count;
+	mouse_links_T *block;
+	if (needed < 512)
+	    needed = 512;
+	if (needed > (INT_MAX - offsetof(mouse_links_T, links)) / sizeof(mouse_link_T))
+	    return FAIL;
+	block = (mouse_links_T *)alloc_id(offsetof(mouse_links_T, links)
+				+ needed * sizeof(mouse_link_T), aid_mouse_links);
+	if (block == NULL)
+	    return FAIL;
+	vim_memset(block->links, 0, needed * sizeof(mouse_link_T));
+	block->next = mouse_link_blocks;
+	mouse_link_blocks = block;
+	mouse_links_add(block->links, needed);
+    }
+    return free_mouse_link_count >= count ? OK : FAIL;
+}
+
+static mouse_link_T *
+mouse_capture_at(mouse_link_T *before, bool barrier)
+{
+    mouse_link_T *link;
+
+    if (!mouse_links_initialized)
+    {
+	mouse_links_initialized = true;
+	mouse_links_add(initial_mouse_links, 512);
+    }
+    link = free_mouse_links;
+    if (link == NULL)
+    {
+	mouse_link_unref(mouse_frontier);
+	mouse_frontier = &mouse_unknown;
+	return &mouse_unknown;
+    }
+    free_mouse_links = link->free_next;
+    --free_mouse_link_count;
+    vim_memset(link, 0, sizeof(*link));
+    link->refs = 1;
+    link->parent = before;
+    link->barrier = barrier;
+    mouse_link_ref(link->parent);
+    if (link->parent != &mouse_orphan && link->parent != &mouse_unknown
+	    && link->parent->child == NULL)
+	link->parent->child = link;
+    if (mouse_frontier == before)
+    {
+	mouse_link_unref(mouse_frontier);
+	mouse_frontier = link;
+	mouse_link_ref(link); // caller and frontier have independent ownership
+    }
+#ifdef FEAT_EVAL
+    ++mouse_link_count;
+#endif
+    return link;
+}
+
+    static mouse_link_T *
+mouse_press_point(mouse_link_T *before)
+{
+    mouse_link_T *link = free_mouse_links;
+
+    if (link == NULL)
+	return &mouse_unknown;
+    free_mouse_links = link->free_next;
+    --free_mouse_link_count;
+    vim_memset(link, 0, sizeof(*link));
+    link->refs = 1;
+#ifdef FEAT_EVAL
+    ++mouse_link_count;
+#endif
+    if (mouse_frontier == before)
+    {
+	mouse_link_unref(mouse_frontier);
+	mouse_frontier = link;
+	mouse_link_ref(link);
+    }
+    return link;
+}
+
+    static void
+mouse_link_set(mouse_link_T *link, mouse_provenance_T kind, mouse_episode_T *episode)
+{
+    mouse_link_ref(link);
+    while (link != NULL && link != &mouse_orphan && link != &mouse_unknown)
+    {
+	mouse_link_T *parent = link->parent;
+	mouse_link_T *child;
+	if (link->settled)
+	{
+	    mouse_link_unref(link);
+	    return;
+	}
+	link->settled = true;
+	link->alias = false;
+	link->kind = kind;
+	link->episode = episode;
+	mouse_episode_ref(episode);
+	link->parent = NULL;
+	if (parent != NULL && parent->child == link)
+	    parent->child = NULL;
+	child = link->child;
+	if (child != NULL && child->alias)
+	    mouse_link_ref(child);
+	else
+	    child = NULL;
+	mouse_link_unref(parent);
+	mouse_link_unref(link);
+	link = child;
+    }
+}
+
+    static void
+mouse_link_alias(mouse_link_T *link)
+{
+    if (link == NULL || link->settled)
+	return;
+    link->alias = true;
+    while (link->parent != NULL && link->parent->alias && !link->parent->settled)
+    {
+	mouse_link_T *parent = link->parent;
+	mouse_link_T *grandparent = parent->parent;
+	mouse_link_ref(grandparent);
+	if (parent->child == link)
+	    parent->child = NULL;
+	link->parent = grandparent;
+	if (grandparent != NULL && grandparent->child == NULL)
+	    grandparent->child = link;
+	mouse_link_unref(parent);
+    }
+    if (link->parent == NULL)
+	mouse_link_set(link, MPR_UNKNOWN, NULL);
+    else if (link->parent->settled)
+	mouse_link_set(link, link->parent->kind, link->parent->episode);
+}
+
+/* Following input depends on the replacement of this captured mapping. */
+    static void
+mouse_link_forward(mouse_link_T *link, mouse_link_T *parent)
+{
+    mouse_link_T *before;
+
+    if (link->settled || link == parent)
+	return;
+    if (parent == NULL)
+	parent = &mouse_unknown;
+    mouse_link_ref(parent);
+    before = link->parent;
+    if (before != NULL && before->child == link)
+	before->child = NULL;
+    link->parent = parent;
+    if (parent != &mouse_orphan && parent != &mouse_unknown && !parent->settled)
+	parent->child = link;
+    mouse_link_unref(before);
+    mouse_link_alias(link);
+}
+
+    mouse_episode_T *
+mouse_link_episode(mouse_link_T *link)
+{
+    if (link != NULL && link->alias)
+	mouse_link_alias(link);
+    return link != NULL && link->settled && link->kind == MPR_EPISODE
+						 ? link->episode : NULL;
+}
+
+    mouse_episode_T *
+mouse_event_episode(mouse_event_T *event)
+{
+    return event == NULL ? NULL : event->press != NULL
+					 ? event->press : mouse_link_episode(event->origin);
+}
+
+    void
+mouse_event_hold(mouse_event_T *event)
+{
+    if (event != NULL)
+	++event->refs;
+}
+
+    void
+mouse_event_drop(mouse_event_T *event)
+{
+    if (event != NULL && --event->refs == 0)
+    {
+	mouse_link_unref(event->origin);
+	mouse_episode_unref(event->press);
+#ifdef FEAT_EVAL
+	--mouse_event_count;
+#endif
+	vim_free(event);
+    }
+}
+
+    void
+mouse_event_ref(mouse_event_T *event)
+{
+    if (event != NULL)
+    {
+	if (event->press != NULL)
+	    ++event->press->live_refs;
+	mouse_event_hold(event);
+    }
+}
+
+    void
+mouse_event_unref(mouse_event_T *event)
+{
+    if (event != NULL)
+    {
+	if (event->press != NULL && --event->press->live_refs == 0
+					 && event->press->state == ME_PENDING)
+	    mouse_episode_retire(event->press);
+	mouse_event_drop(event);
+    }
+}
+
+    void
+mouse_input_set(mouse_event_T *event, mouse_link_T *link)
+{
+    mouse_event_ref(event);
+    mouse_link_ref(link);
+    mouse_event_unref(mouse_input_event);
+    mouse_link_unref(mouse_input_link);
+    mouse_input_event = event;
+    mouse_input_link = link;
+}
+
+    void
+input_origin_ref(input_origin_T *origin)
+{
+    mouse_link_ref(origin->mouse_link);
+    if (origin->mouse_producer && origin->mouse_link != NULL
+					 && origin->mouse_link != &mouse_unknown)
+	++origin->mouse_link->producers;
+    mouse_event_ref(origin->mouse_event);
+}
+
+    void
+input_origin_unref(input_origin_T *origin, bool transfer)
+{
+    mouse_link_T *link = origin->mouse_link;
+    if (origin->mouse_producer && link != NULL && link != &mouse_unknown
+		&& --link->producers == 0 && !link->settled)
+    {
+	if (transfer || !link->barrier)
+	    mouse_link_alias(link);
+	else
+	    mouse_link_set(link, MPR_ORPHAN, NULL);
+    }
+    mouse_link_unref(link);
+    mouse_event_unref(origin->mouse_event);
+    origin->mouse_link = NULL;
+    origin->mouse_event = NULL;
+    origin->mouse_producer = false;
+}
+
+    void
+input_origins_ref(input_origin_T *origins, int len)
+{
+    if (origins == NULL)
+	return;
+    for (int i = 0; i < len; ++i)
+	input_origin_ref(&origins[i]);
+}
+
+    void
+input_origins_unref(input_origin_T *origins, int len, bool transfer)
+{
+    if (origins == NULL)
+	return;
+    for (int i = 0; i < len; ++i)
+	input_origin_unref(&origins[i], transfer);
+}
+
+    void
+mouse_string_ref(mouse_string_T *string)
+{
+    if (string != NULL)
+	++string->refs;
+}
+
+    void
+mouse_string_unref(mouse_string_T *string)
+{
+    if (string != NULL && --string->refs == 0)
+    {
+	input_origins_unref(string->origins, string->len, false);
+	vim_free(string->origins);
+	vim_free(string->bytes);
+	vim_free(string);
+    }
+}
+
+    mouse_string_T *
+mouse_string_alloc(char_u *bytes, int len)
+{
+    mouse_string_T *string;
+
+    if (len < 0 || (size_t)len > INT_MAX / sizeof(input_origin_T))
+	return NULL;
+    string = ALLOC_CLEAR_ONE_ID(mouse_string_T, aid_mouse_string);
+    if (string == NULL)
+	return NULL;
+    string->refs = 1;
+    string->bytes = vim_strnsave(bytes, len);
+    string->origins = len == 0 ? NULL : ALLOC_CLEAR_MULT(input_origin_T, len);
+    if (string->bytes == NULL || (len != 0 && string->origins == NULL))
+    {
+	mouse_string_unref(string);
+	return NULL;
+    }
+    string->len = len;
+    return string;
+}
+
+    mouse_string_T *
+mouse_string_join(mouse_string_T *a, mouse_string_T *b)
+{
+    mouse_string_T *joined;
+    char_u *bytes;
+
+    if (a == NULL || b == NULL || a->len > INT_MAX - b->len)
+	return NULL;
+    mouse_string_ref(a);
+    mouse_string_ref(b);
+    bytes = alloc(a->len + b->len + 1);
+    if (bytes == NULL)
+	joined = NULL;
+    else
+    {
+	mch_memmove(bytes, a->bytes, a->len);
+	mch_memmove(bytes + a->len, b->bytes, b->len);
+	joined = mouse_string_alloc(bytes, a->len + b->len);
+	vim_free(bytes);
+	if (joined != NULL)
+	{
+	    mch_memmove(joined->origins, a->origins, a->len * sizeof(input_origin_T));
+	    mch_memmove(joined->origins + a->len, b->origins, b->len * sizeof(input_origin_T));
+	    input_origins_ref(joined->origins, joined->len);
+	}
+    }
+    mouse_string_unref(a);
+    mouse_string_unref(b);
+    return joined;
+}
+
+    mouse_string_T *
+get_recorded_mouse(void)
+{
+    mouse_string_T *string = recorded_mouse;
+
+    recorded_mouse = NULL;
+    return string;
+}
+
+    void
+mouse_capture_reset(int kind)
+{
+    mouse_link_unref(mouse_frontier);
+    mouse_frontier = kind == MPR_ORPHAN ? &mouse_orphan : &mouse_unknown;
+}
 
 /*
  * Free and clear a buffer.
@@ -124,6 +568,8 @@ free_buff(buffheader_T *buf)
     for (p = buf->bh_first.b_next; p != NULL; p = np)
     {
 	np = p->b_next;
+	input_origins_unref(p->b_mouse, (int)p->b_strlen, false);
+	vim_free(p->b_mouse);
 	vim_free(p);
     }
     buf->bh_first.b_next = NULL;
@@ -177,12 +623,19 @@ get_recorded(void)
 {
     char_u	*p;
     size_t	len;
+    buffheader_T saved = recordbuff;
 
-    p = get_buffcont(&recordbuff, TRUE, &len);
+    recordbuff.bh_first.b_next = NULL;
+    recordbuff.bh_curr = NULL;
+    mouse_string_unref(recorded_mouse);
+    recorded_mouse = NULL;
+
+    p = get_buffcont(&saved, TRUE, &len);
     if (p == NULL)
+    {
+	free_buff(&saved);
 	return NULL;
-
-    free_buff(&recordbuff);
+    }
 
     /*
      * Remove the characters that were added the last time, these must be the
@@ -200,6 +653,36 @@ get_recorded(void)
      */
     if (len > 0 && restart_edit != 0 && p[len - 1] == Ctrl_O)
 	p[len - 1] = NUL;
+    len = STRLEN(p);
+    for (buffblock_T *block = saved.bh_first.b_next; block != NULL; block = block->b_next)
+	for (size_t i = 0; i < block->b_strlen; ++i)
+	    if (block->b_mouse[i].mouse_event != NULL)
+	    {
+		recorded_mouse = mouse_string_alloc(p, (int)len);
+		if (recorded_mouse == NULL)
+		{
+		    vim_free(p);
+		    p = NULL;
+		}
+		else
+		{
+		    int offset = 0;
+		    for (buffblock_T *b = saved.bh_first.b_next; b != NULL && offset < (int)len;
+								b = b->b_next)
+		    {
+			int count = (int)b->b_strlen;
+			if (count > (int)len - offset)
+			    count = (int)len - offset;
+			mch_memmove(recorded_mouse->origins + offset, b->b_mouse,
+							count * sizeof(input_origin_T));
+			input_origins_ref(recorded_mouse->origins + offset, count);
+			offset += count;
+		    }
+		}
+		goto recorded_done;
+	    }
+recorded_done:
+    free_buff(&saved);
 
     return (p);
 }
@@ -227,9 +710,29 @@ add_buff(
     char_u		*s,
     long		slen)	// length of "s" or -1
 {
+    input_origin_T *plan;
+    mouse_link_T *capture;
+    mouse_event_T *transfer;
+
     if (slen < 0)
 	slen = (long)STRLEN(s);
     if (slen == 0)				// don't add empty strings
+	return;
+    capture = buf == &recordbuff && mouse_record_link != NULL ? mouse_record_link
+	: mouse_input_link == NULL ? mouse_frontier : mouse_input_link;
+    transfer = buf == &recordbuff ? mouse_record_event : mouse_input_event;
+    mouse_link_ref(capture);
+    mouse_event_ref(transfer);
+    if (mouse_input_prepare((size_t)slen) == FAIL)
+    {
+	mouse_event_unref(transfer);
+	mouse_link_unref(capture);
+	return;
+    }
+    plan = mouse_plan(s, (int)slen, capture, transfer, false, NULL);
+    mouse_event_unref(transfer);
+    mouse_link_unref(capture);
+    if (plan == NULL)
 	return;
 
     if (buf->bh_first.b_next == NULL)	// first add to list
@@ -240,6 +743,7 @@ add_buff(
     else if (buf->bh_curr == NULL)	// buffer has already been read
     {
 	iemsg(e_add_to_internal_buffer_that_was_already_read_from);
+	mouse_plan_free(plan, (int)slen);
 	return;
     }
     else if (buf->bh_index != 0)
@@ -247,6 +751,9 @@ add_buff(
 	mch_memmove(buf->bh_first.b_next->b_str,
 		    buf->bh_first.b_next->b_str + buf->bh_index,
 		    (buf->bh_first.b_next->b_strlen - buf->bh_index) + 1);
+	mch_memmove(buf->bh_first.b_next->b_mouse,
+		    buf->bh_first.b_next->b_mouse + buf->bh_index,
+		    (buf->bh_first.b_next->b_strlen - buf->bh_index) * sizeof(input_origin_T));
 	buf->bh_first.b_next->b_strlen -= buf->bh_index;
 	buf->bh_space += buf->bh_index;
     }
@@ -255,6 +762,8 @@ add_buff(
     if (!buf->bh_create_newblock && buf->bh_space >= (int)slen)
     {
 	vim_strncpy(buf->bh_curr->b_str + buf->bh_curr->b_strlen, s, (size_t)slen);
+	mch_memmove(buf->bh_curr->b_mouse + buf->bh_curr->b_strlen, plan,
+						 slen * sizeof(input_origin_T));
 	buf->bh_curr->b_strlen += slen;
 	buf->bh_space -= slen;
     }
@@ -269,8 +778,29 @@ add_buff(
 	    len = slen;
 	p = alloc(offsetof(buffblock_T, b_str) + len + 1);
 	if (p == NULL)
+	{
+	    mouse_plan_free(plan, (int)slen);
 	    return; // no space, just forget it
+	}
+	p->b_mouse = ALLOC_CLEAR_MULT(input_origin_T, len);
+	if (p->b_mouse == NULL)
+	{
+	    vim_free(p);
+	    mouse_plan_free(plan, (int)slen);
+	    return;
+	}
+	// Preparation can run input recovery.  Select the current insertion link.
+	if (buf->bh_first.b_next == NULL)
+	    buf->bh_curr = &buf->bh_first;
+	else if (buf->bh_curr == NULL)
+	{
+	    vim_free(p->b_mouse);
+	    vim_free(p);
+	    mouse_plan_free(plan, (int)slen);
+	    return;
+	}
 	vim_strncpy(p->b_str, s, (size_t)slen);
+	mch_memmove(p->b_mouse, plan, slen * sizeof(input_origin_T));
 	p->b_strlen = slen;
 	buf->bh_space = (int)(len - slen);
 	buf->bh_create_newblock = FALSE;
@@ -279,6 +809,7 @@ add_buff(
 	buf->bh_curr->b_next = p;
 	buf->bh_curr = p;
     }
+    vim_free(plan); // ownership of metadata moved into the block
 }
 
 /*
@@ -292,6 +823,8 @@ delete_buff_tail(buffheader_T *buf, int slen)
 	return;  // nothing to delete
     if (buf->bh_curr->b_strlen < (size_t)slen)
 	return;
+    input_origins_unref(buf->bh_curr->b_mouse + buf->bh_curr->b_strlen - slen,
+								  slen, false);
 
     buf->bh_curr->b_str[buf->bh_curr->b_strlen - (size_t)slen] = NUL;
     buf->bh_curr->b_strlen -= slen;
@@ -364,10 +897,10 @@ add_char_buff(buffheader_T *buf, int c)
 }
 
 // First read ahead buffer. Used for translated commands.
-static buffheader_T readbuf1 = {{NULL, 0, {NUL}}, NULL, 0, 0, FALSE};
+static buffheader_T readbuf1 = {{NULL, 0, NULL, {NUL}}, NULL, 0, 0, FALSE};
 
 // Second read ahead buffer. Used for redo.
-static buffheader_T readbuf2 = {{NULL, 0, {NUL}}, NULL, 0, 0, FALSE};
+static buffheader_T readbuf2 = {{NULL, 0, NULL, {NUL}}, NULL, 0, 0, FALSE};
 
 /*
  * Get one byte from the read buffers.  Use readbuf1 one first, use readbuf2
@@ -379,6 +912,11 @@ static buffheader_T readbuf2 = {{NULL, 0, {NUL}}, NULL, 0, 0, FALSE};
 read_readbuffers(int advance)
 {
     int c;
+
+    mouse_event_unref(mouse_stuff_event);
+    mouse_link_unref(mouse_stuff_link);
+    mouse_stuff_event = NULL;
+    mouse_stuff_link = NULL;
 
     c = read_readbuf(&readbuf1, advance);
     if (c == NUL)
@@ -397,12 +935,18 @@ read_readbuf(buffheader_T *buf, int advance)
 
     curr = buf->bh_first.b_next;
     c = curr->b_str[buf->bh_index];
+    mouse_stuff_event = curr->b_mouse[buf->bh_index].mouse_event;
+    mouse_stuff_link = curr->b_mouse[buf->bh_index].mouse_link;
+    mouse_event_ref(mouse_stuff_event);
+    mouse_link_ref(mouse_stuff_link);
 
     if (advance)
     {
+	input_origin_unref(&curr->b_mouse[buf->bh_index], true);
 	if (curr->b_str[++buf->bh_index] == NUL)
 	{
 	    buf->bh_first.b_next = curr->b_next;
+	    vim_free(curr->b_mouse);
 	    vim_free(curr);
 	    buf->bh_index = 0;
 	}
@@ -479,11 +1023,17 @@ flush_buffers(flush_buffers_T flush_typeahead)
 	// but only when enough space left in typebuf
 	if (typebuf.tb_off + typebuf.tb_maplen >= typebuf.tb_buflen)
 	{
+	    typebuf_native_delete(typebuf.tb_len, 0);
+	    input_origins_unref(typebuf_owner->tbo_origins + typebuf.tb_off,
+						      typebuf.tb_len, false);
 	    typebuf.tb_off = MAXMAPLEN;
 	    typebuf.tb_len = 0;
 	}
 	else
 	{
+	    typebuf_native_delete(typebuf.tb_maplen, 0);
+	    input_origins_unref(typebuf_owner->tbo_origins + typebuf.tb_off,
+						   typebuf.tb_maplen, false);
 	    typebuf.tb_off += typebuf.tb_maplen;
 	    typebuf.tb_len -= typebuf.tb_maplen;
 	}
@@ -501,6 +1051,9 @@ flush_buffers(flush_buffers_T flush_typeahead)
 	    // time and we have to get them all.
 	    while (inchar(typebuf.tb_buf, typebuf.tb_buflen - 1, 10L) != 0)
 		;
+	typebuf_native_delete(typebuf.tb_len, 0);
+	input_origins_unref(typebuf_owner->tbo_origins + typebuf.tb_off,
+						      typebuf.tb_len, false);
 	typebuf.tb_off = MAXMAPLEN;
 	typebuf.tb_len = 0;
 #if defined(FEAT_CLIENTSERVER) || defined(FEAT_EVAL)
@@ -1024,6 +1577,7 @@ init_typebuf(void)
 
     typebuf.tb_buf = typebuf_init;
     typebuf.tb_noremap = noremapbuf_init;
+    typebuf_owner->tbo_origins = originbuf_init;
     typebuf.tb_buflen = TYPELEN_INIT;
     typebuf.tb_len = 0;
     typebuf.tb_off = MAXMAPLEN + 4;
@@ -1031,8 +1585,1062 @@ init_typebuf(void)
 }
 
 /*
- * Returns TRUE when keys cannot be remapped.
+ * Native source positions and normalized storage identities are independent.
  */
+    void
+input_origin_new(input_origin_T *origins, char_u *bytes, int len)
+{
+    static long_u next = 0;
+    int i;
+
+    for (i = 0; i < len; ++i)
+    {
+	// Exhaustion stays unknown; an old native identity is never reused.
+	origins[i].mouse_link = mouse_capture_at(mouse_frontier,
+				    bytes[i] == ESC || bytes[i] == CSI);
+	origins[i].mouse_event = NULL;
+	origins[i].mouse_producer = origins[i].mouse_link != &mouse_unknown;
+	origins[i].mouse_native = true;
+	if (origins[i].mouse_producer)
+	    ++origins[i].mouse_link->producers;
+	origins[i].spent = false;
+	origins[i].literal = false;
+	if (next != (long_u)-1)
+	    origins[i].first = origins[i].last = ++next;
+	else
+	    origins[i].first = origins[i].last = 0;
+    }
+    // Assign storage identities separately from native source positions.
+    input_origin_identity(origins, len);
+}
+
+    void
+input_origin_identity(input_origin_T *origins, int len)
+{
+    static long_u next = 0;
+    int i;
+
+    for (i = 0; i < len; ++i)
+	origins[i].identity = next == (long_u)-1 ? 0 : ++next;
+}
+
+    void
+input_origin_unknown(input_origin_T *origins, int len)
+{
+    int i;
+
+    input_origin_identity(origins, len);
+    for (i = 0; i < len; ++i)
+    {
+	origins[i].first = origins[i].last = 0;
+	origins[i].mouse_link = NULL;
+	origins[i].mouse_event = NULL;
+	origins[i].mouse_producer = false;
+	origins[i].mouse_native = false;
+	origins[i].spent = false;
+	origins[i].literal = false;
+    }
+}
+
+    input_origin_T
+input_origin_span(input_origin_T *origins, int len)
+{
+    input_origin_T span = {0, 0, 0, false, false};
+    int i;
+
+    if (len <= 0 || origins == NULL)
+	return span;
+    span = origins[0];
+    for (i = 1; i < len; ++i)
+    {
+	span.spent = span.spent || origins[i].spent;
+	span.literal = span.literal || origins[i].literal;
+	if (span.first == 0 || origins[i].first == 0
+		|| origins[i].first < origins[i - 1].first
+		|| (origins[i].first > span.last
+		    && origins[i].first - span.last != 1))
+	{
+	    span.first = span.last = 0;
+	}
+	if (span.first != 0 && origins[i].last > span.last)
+	    span.last = origins[i].last;
+    }
+    return span;
+}
+
+    void
+mouse_carrier_ref(mouse_carrier_T *carrier)
+{
+    if (carrier != NULL)
+	++carrier->refs;
+}
+
+    void
+mouse_carrier_unref(mouse_carrier_T *carrier)
+{
+    if (carrier != NULL && --carrier->refs == 0)
+    {
+#ifdef FEAT_EVAL
+	--mouse_carrier_count;
+#endif
+	vim_free(carrier->bytes);
+	input_origins_unref(carrier->origins, carrier->len, true);
+	vim_free(carrier->origins);
+	vim_free(carrier->packets);
+	mouse_event_drop(carrier->mouse_event);
+	mouse_episode_unref(carrier->reserved_episode);
+	vim_free(carrier);
+    }
+}
+
+/* Mark only interpreted source bytes, not a reservation's lookahead tail. */
+    static void
+mouse_carrier_spend(mouse_carrier_T *carrier, int insertion, int inserted)
+{
+    typebuf_owner_T *owner = carrier->owner;
+    int i;
+
+    if (owner == NULL || owner->tbo_closed
+	    || (carrier->state != MC_DECODED_READY && !carrier->decoding))
+	return;
+    for (i = 0; i < carrier->consumed; ++i)
+    {
+	int pos = carrier->offset + i;
+	if (pos >= insertion)
+	    pos += inserted;
+	if (pos >= 0 && owner->tbo_typebuf.tb_off + pos
+						 < owner->tbo_typebuf.tb_buflen
+		&& owner->tbo_origins[owner->tbo_typebuf.tb_off + pos].identity
+						== carrier->origins[i].identity)
+	    owner->tbo_origins[owner->tbo_typebuf.tb_off + pos].spent = true;
+    }
+}
+
+    static void
+mouse_carrier_literal(mouse_carrier_T *carrier, int insertion, int inserted)
+{
+    typebuf_owner_T *owner = carrier->owner;
+    int len = carrier->state == MC_PUBLISHED
+					 ? carrier->coverage : carrier->consumed;
+
+    if (owner == NULL || owner->tbo_closed)
+	return;
+    for (int i = 0; i < len; ++i)
+    {
+	int pos = carrier->offset + i;
+	if (pos >= insertion)
+	    pos += inserted;
+	if (pos >= 0 && owner->tbo_typebuf.tb_off + pos
+						 < owner->tbo_typebuf.tb_buflen)
+	{
+	    input_origin_T *origin = &owner->tbo_origins[owner->tbo_typebuf.tb_off + pos];
+	    long_u identity = carrier->state == MC_PUBLISHED
+		? carrier->result_ids[carrier->view_start + i]
+		: carrier->origins[i].identity;
+	    if (origin->spent && origin->identity == identity)
+		origin->literal = true;
+	}
+    }
+}
+
+    static void
+mouse_carrier_discard(mouse_carrier_T *carrier)
+{
+    if (carrier->state != MC_PUBLISHED)
+    {
+	carrier->disposition = carrier->state == MC_DECODED_READY
+		|| carrier->decoding ? MC_CANCELED_DECODED : MC_UNINTERPRETED;
+	carrier->state = MC_DISCARDED;
+	if (carrier->mouse_event != NULL && carrier->mouse_event->press != NULL
+		&& carrier->mouse_event->press->state == ME_PENDING)
+	    mouse_episode_retire(carrier->mouse_event->press);
+    }
+}
+
+/* Mutation hooks allocate nothing, including detaching retained carriers. */
+    static void
+typebuf_native_remove(int len, int offset, bool deletion)
+{
+    mouse_carrier_T **link = &typebuf_owner->tbo_carriers;
+
+    while (*link != NULL)
+    {
+	mouse_carrier_T *carrier = *link;
+	int end = carrier->offset + carrier->coverage;
+
+	if (offset < end && offset + len > carrier->offset)
+	{
+	    if (carrier->state == MC_PUBLISHED && deletion
+		    && offset <= carrier->offset && offset + len < end)
+	    {
+		int removed = offset + len - carrier->offset;
+		carrier->view_start += removed;
+		carrier->coverage -= removed;
+		carrier->offset = offset;
+		link = &carrier->next;
+		continue;
+	    }
+	    mouse_carrier_spend(carrier, INT_MAX, 0);
+	    mouse_carrier_literal(carrier, INT_MAX, 0);
+	    mouse_carrier_discard(carrier);
+	    carrier->dropped = offset <= carrier->offset && offset + len >= end;
+	    carrier->damaged = !carrier->dropped;
+	    carrier->owner = NULL;
+	    *link = carrier->next;
+	    carrier->next = NULL;
+	    mouse_carrier_unref(carrier);
+	}
+	else
+	{
+	    if (deletion && offset + len <= carrier->offset)
+		carrier->offset -= len;
+	    link = &carrier->next;
+	}
+    }
+}
+
+    void
+typebuf_native_delete(int len, int offset)
+{
+    if (len > 0)
+	typebuf_native_remove(len, offset, true);
+}
+
+    void
+typebuf_native_replace(int len, int offset)
+{
+    if (len > 0)
+    {
+	typebuf_native_remove(len, offset, false);
+	input_origins_unref(typebuf_owner->tbo_origins + typebuf.tb_off + offset,
+		len, false);
+	input_origin_unknown(typebuf_owner->tbo_origins + typebuf.tb_off + offset,
+		len);
+    }
+}
+
+    void
+typebuf_native_insert(int len, int offset)
+{
+    mouse_carrier_T **link = &typebuf_owner->tbo_carriers;
+
+    if (len == 0)
+	return;
+    while (*link != NULL)
+    {
+	mouse_carrier_T *carrier = *link;
+	if (offset > carrier->offset
+		&& offset < carrier->offset + carrier->coverage)
+	{
+	    mouse_carrier_spend(carrier, offset, len);
+	    mouse_carrier_literal(carrier, offset, len);
+	    mouse_carrier_discard(carrier);
+	    carrier->damaged = true;
+	    carrier->owner = NULL;
+	    *link = carrier->next;
+	    carrier->next = NULL;
+	    mouse_carrier_unref(carrier);
+	}
+	else
+	{
+	    if (offset <= carrier->offset)
+		carrier->offset += len;
+	    link = &carrier->next;
+	}
+    }
+}
+
+/*
+ * Reserve before the decoder can write coordinates or held-button state.
+ * One record per input byte bounds all possible packet starts.  The carrier
+ * owns an immutable prefix image; an incomplete admission may extend it after
+ * validation.  Packet identities are (retained carrier, image byte offset).
+ */
+    static int
+mouse_sources_equal(input_origin_T *a, input_origin_T *b, int len)
+{
+    for (int i = 0; i < len; ++i)
+	if (a[i].identity != b[i].identity || a[i].first != b[i].first
+		|| a[i].last != b[i].last || a[i].spent != b[i].spent
+		|| a[i].literal != b[i].literal || a[i].mouse_link != b[i].mouse_link
+		|| a[i].mouse_event != b[i].mouse_event)
+	    return false;
+    return true;
+}
+
+    mouse_carrier_T *
+mouse_carrier_prepare(int offset, bool *retry)
+{
+    typebuf_owner_T *owner = typebuf_owner;
+    mouse_carrier_T *carrier;
+    mouse_carrier_T *prepared;
+    int count = typebuf.tb_change_cnt;
+    int len = typebuf.tb_len - offset;
+    int available = len;
+    int old_off = typebuf.tb_off;
+    input_origin_T anchor;
+
+    if (retry != NULL)
+	*retry = false;
+    for (int i = 0; i < len; ++i)
+	if (owner->tbo_origins[old_off + offset + i].spent)
+	{
+	    len = i;
+	    break;
+	}
+    if (len <= 0 || (size_t)len > (size_t)INT_MAX / sizeof(mouse_packet_T))
+	return NULL;
+    anchor = owner->tbo_origins[old_off + offset];
+    if (anchor.identity == 0)
+	return NULL;
+    for (carrier = owner->tbo_carriers; carrier != NULL; carrier = carrier->next)
+	if (carrier->offset == offset)
+	    break;
+    if (carrier != NULL && carrier->len == len)
+	return carrier;
+
+    typebuf_owner_ref(owner);
+    mouse_carrier_ref(carrier);
+    prepared = ALLOC_CLEAR_ONE_ID(mouse_carrier_T, aid_mouse_carrier);
+    if (prepared != NULL)
+    {
+#ifdef FEAT_EVAL
+	++mouse_carrier_count;
+#endif
+	prepared->refs = 1;
+	prepared->survivor = -1;
+	prepared->bytes = alloc_id(len + 1, aid_mouse_carrier_bytes);
+	if (prepared->bytes != NULL)
+	    prepared->origins = (input_origin_T *)alloc_id(
+			len * sizeof(input_origin_T), aid_mouse_carrier_origins);
+	if (prepared->origins != NULL)
+	    prepared->packets = (mouse_packet_T *)alloc_id(
+			len * sizeof(mouse_packet_T), aid_mouse_carrier_packets);
+	if (prepared->packets != NULL)
+	{
+	    prepared->mouse_event = ALLOC_CLEAR_ONE_ID(mouse_event_T, aid_mouse_event);
+	    if (prepared->mouse_event != NULL)
+	    {
+		prepared->mouse_event->refs = 1;
+#ifdef FEAT_EVAL
+		++mouse_event_count;
+#endif
+		prepared->reserved_episode = mouse_episode_new();
+	    }
+	}
+    }
+#ifdef FEAT_EVAL
+    if (mouse_prepare_term_for_testing)
+    {
+	mouse_prepare_term_for_testing = FALSE;
+	(void)set_option_value((char_u *)"ttymouse", 0, (char_u *)"", 0);
+    }
+    if (mouse_prepare_flush_for_testing)
+    {
+	mouse_prepare_flush_for_testing = FALSE;
+	flush_buffers(FLUSH_MINIMAL);
+    }
+#endif
+    if (prepared == NULL || prepared->packets == NULL
+	    || prepared->mouse_event == NULL || prepared->reserved_episode == NULL
+	    || owner != typebuf_owner || owner->tbo_closed
+	    || typebuf.tb_change_cnt != count
+	    || typebuf.tb_off != old_off || typebuf.tb_len - offset != available
+	    || owner->tbo_origins[old_off + offset].identity != anchor.identity
+	    || (carrier != NULL && (carrier->owner != owner
+		|| carrier->len > len
+		|| memcmp(carrier->bytes, typebuf.tb_buf + typebuf.tb_off + offset,
+							 carrier->len) != 0
+		|| !mouse_sources_equal(carrier->origins,
+			owner->tbo_origins + old_off + offset, carrier->len))))
+    {
+	mouse_carrier_unref(prepared);
+	mouse_carrier_unref(carrier);
+	typebuf_owner_unref(owner);
+	return NULL;
+    }
+    mch_memmove(prepared->bytes, typebuf.tb_buf + typebuf.tb_off + offset, len);
+    prepared->bytes[len] = NUL;
+    mch_memmove(prepared->origins, owner->tbo_origins + typebuf.tb_off + offset,
+						len * sizeof(input_origin_T));
+    for (int i = 0; i < len; ++i)
+    {
+	prepared->origins[i].mouse_producer = false;
+	input_origin_ref(&prepared->origins[i]);
+    }
+    prepared->len = len;
+    prepared->coverage = len;
+    prepared->barrier = len < available;
+    prepared->offset = offset;
+    prepared->owner = owner;
+    if (carrier == NULL)
+    {
+	carrier = prepared;
+	carrier->next = owner->tbo_carriers;
+	owner->tbo_carriers = carrier;
+    }
+    else
+    {
+	mch_memmove(prepared->packets, carrier->packets,
+				  carrier->packet_count * sizeof(mouse_packet_T));
+	vim_free(carrier->bytes);
+	input_origins_unref(carrier->origins, carrier->len, true);
+	vim_free(carrier->origins);
+	vim_free(carrier->packets);
+	carrier->bytes = prepared->bytes;
+	carrier->origins = prepared->origins;
+	carrier->packets = prepared->packets;
+	carrier->len = len;
+	carrier->coverage = len;
+	carrier->barrier = prepared->barrier;
+	prepared->bytes = NULL;
+	prepared->origins = NULL;
+	prepared->packets = NULL;
+	mouse_carrier_unref(prepared);
+	mouse_carrier_unref(carrier); // preparation pin, owner still holds it
+    }
+    typebuf_owner_unref(owner);
+    if (retry != NULL)
+	*retry = true;
+#ifdef FEAT_EVAL
+    if (mouse_carrier_hold_for_testing)
+    {
+	mouse_carrier_unref(mouse_carrier_for_testing);
+	mouse_carrier_for_testing = carrier;
+	mouse_carrier_ref(carrier);
+    }
+#endif
+    return carrier;
+}
+
+    void
+mouse_carrier_packet(mouse_carrier_T *carrier, int start, int end)
+{
+    mouse_packet_T *packet;
+
+    if (carrier == NULL || start < 0 || end <= start || end > carrier->len)
+	return;
+    packet = &carrier->packets[carrier->packet_count++];
+    packet->start = start;
+    packet->len = end - start;
+    packet->origin = input_origin_span(carrier->origins + start, end - start);
+    packet->disposition = MP_PENDING;
+    carrier->consumed = end;
+}
+
+    static void
+mouse_native_bind(mouse_carrier_T *carrier)
+{
+    mouse_event_T *event = carrier->mouse_event;
+    mouse_packet_T *survivor;
+    input_origin_T *first;
+    mouse_link_T *before;
+    int click = false;
+    int drag = false;
+
+    if (carrier->survivor < 0 || carrier->survivor >= carrier->packet_count)
+	return;
+    survivor = &carrier->packets[carrier->survivor];
+    first = &carrier->origins[survivor->start];
+    before = first->mouse_link;
+    if (first->mouse_native && before != NULL && !before->settled)
+	before = before->parent;
+    if (before == NULL)
+	before = &mouse_unknown;
+    event->key = carrier->key;
+    get_mouse_button(KEY2TERMCAP1(event->key), &click, &drag);
+    if (click)
+    {
+	event->press = carrier->reserved_episode;
+	carrier->reserved_episode = NULL;
+	event->origin = carrier->origins[survivor->start + survivor->len - 1].mouse_link;
+	if (event->origin == NULL)
+	    event->origin = &mouse_unknown;
+    }
+    else
+    {
+	event->origin = drag || carrier->is_release ? before : &mouse_orphan;
+	mouse_episode_unref(carrier->reserved_episode);
+	carrier->reserved_episode = NULL;
+    }
+    mouse_link_ref(event->origin);
+    if (carrier->state == MC_DISCARDED && event->press != NULL)
+	mouse_episode_retire(event->press);
+    for (int packet = 0; packet < carrier->packet_count; ++packet)
+    {
+	mouse_packet_T *part = &carrier->packets[packet];
+	for (int i = part->start; i < part->start + part->len; ++i)
+	{
+	    input_origin_T *origin = &carrier->origins[i];
+	    if (!origin->mouse_native || origin->mouse_link == NULL)
+		continue;
+	    if (click)
+		mouse_link_set(origin->mouse_link,
+			packet == carrier->survivor ? MPR_EPISODE : MPR_ORPHAN,
+			packet == carrier->survivor ? event->press : NULL);
+	    else if (packet == carrier->survivor && !drag)
+		mouse_link_set(origin->mouse_link, MPR_ORPHAN, NULL);
+	    else
+		mouse_link_alias(origin->mouse_link);
+	}
+    }
+    if (carrier->owner != NULL && !carrier->owner->tbo_closed
+		&& carrier->state == MC_RAW)
+	for (int i = 0; i < carrier->consumed; ++i)
+	{
+	    input_origin_T *origin = &carrier->owner->tbo_origins[
+			    carrier->owner->tbo_typebuf.tb_off + carrier->offset + i];
+	    if (origin->identity == carrier->origins[i].identity)
+	    {
+		mouse_event_unref(origin->mouse_event);
+		origin->mouse_event = event;
+		mouse_event_ref(event);
+	    }
+	}
+}
+
+/* Cache even a canceled decode for inspection, without resurrecting it. */
+    void
+mouse_carrier_cache(mouse_carrier_T *carrier, char_u *bytes, int len,
+	int key, int modifiers)
+{
+    int i;
+
+    if (carrier == NULL || carrier->result_valid)
+	return;
+    mch_memmove(carrier->result, bytes, len);
+    carrier->result[len] = NUL;
+    carrier->result_len = len;
+    carrier->key = key;
+    carrier->modifiers = modifiers;
+    carrier->row = mouse_row;
+    carrier->col = mouse_col;
+    carrier->result_valid = true;
+    mouse_native_bind(carrier);
+    carrier->decoding = false;
+    for (i = 0; i < carrier->packet_count; ++i)
+	carrier->packets[i].disposition = i == carrier->survivor
+						 ? MP_SURVIVOR : MP_COALESCED;
+    if (carrier->state == MC_RAW)
+    {
+	carrier->state = MC_DECODED_READY;
+	mouse_carrier_spend(carrier, INT_MAX, 0);
+    }
+}
+
+    static mouse_carrier_T **
+mouse_carrier_link(typebuf_owner_T *owner, mouse_carrier_T *carrier)
+{
+    mouse_carrier_T **link = &owner->tbo_carriers;
+
+    while (*link != NULL && *link != carrier)
+	link = &(*link)->next;
+    return link;
+}
+
+    static int
+mouse_carrier_valid(typebuf_owner_T *owner, mouse_carrier_T *carrier)
+{
+    typebuf_T *buf = &owner->tbo_typebuf;
+    int i;
+    int offset = carrier->offset;
+
+    if (owner->tbo_closed || carrier->owner != owner
+	    || carrier->state != MC_DECODED_READY || !carrier->result_valid
+	    || *mouse_carrier_link(owner, carrier) == NULL
+	    || offset < 0 || carrier->coverage != carrier->consumed
+	    || carrier->coverage <= 0 || offset > buf->tb_len
+	    || carrier->coverage > buf->tb_len - offset)
+	return false;
+    if (memcmp(carrier->bytes, buf->tb_buf + buf->tb_off + offset,
+						     carrier->coverage) != 0)
+	return false;
+    for (i = 0; i < carrier->coverage; ++i)
+    {
+	input_origin_T *origin = &owner->tbo_origins[buf->tb_off + offset + i];
+	input_origin_T *source = &carrier->origins[i];
+	if (origin->identity != source->identity
+		|| origin->first != source->first || origin->last != source->last)
+	    return false;
+    }
+    return true;
+}
+
+    static void
+mouse_carrier_cancel(typebuf_owner_T *owner, mouse_carrier_T *carrier)
+{
+    mouse_carrier_T **link = mouse_carrier_link(owner, carrier);
+
+    if (*link == NULL)
+	return;
+    mouse_carrier_spend(carrier, INT_MAX, 0);
+    mouse_carrier_literal(carrier, INT_MAX, 0);
+    mouse_carrier_discard(carrier);
+    carrier->damaged = true;
+    *link = carrier->next;
+    carrier->next = NULL;
+    carrier->owner = NULL;
+    mouse_carrier_unref(carrier);
+}
+
+    static int
+typebuf_count_delete(int count, int offset, int len)
+{
+    return count <= offset ? count : count < offset + len ? offset : count - len;
+}
+
+/*
+ * The sole realization endpoint.  Prepared arrays contain no old input: copy
+ * current owned storage only after revalidation.  One capacity reprepare is
+ * allowed; a continually growing producer cannot trap a reader in a retry loop.
+ */
+    int
+mouse_carrier_publish(mouse_carrier_T *carrier)
+{
+    typebuf_owner_T *owner;
+    char_u *bytes = NULL;
+    char_u *flags = NULL;
+    input_origin_T *origins = NULL;
+    int status = OK;
+    int attempt;
+
+    if (carrier == NULL || carrier->state != MC_DECODED_READY)
+	return OK;
+    owner = carrier->owner;
+    if (owner == NULL)
+	return OK;
+    mouse_carrier_ref(carrier);
+    typebuf_owner_ref(owner);
+    if (owner == typebuf_owner && carrier->result_len > carrier->consumed)
+	state_no_longer_safe("mouse carrier publication");
+    for (attempt = 0; attempt < 2; ++attempt)
+    {
+	typebuf_T *buf = &owner->tbo_typebuf;
+	int extra = carrier->result_len - carrier->consumed;
+	int capacity = 0;
+	int offset;
+	int oldoff;
+	int newoff;
+	int tail;
+	bool allocate;
+	mouse_carrier_T **link;
+	input_origin_T projected;
+	char_u *oldbytes = NULL;
+	char_u *oldflags = NULL;
+	input_origin_T *oldorigins = NULL;
+
+	if (carrier->state != MC_DECODED_READY || owner->tbo_closed)
+	{
+	    status = OK;
+	    break;
+	}
+	if (!mouse_carrier_valid(owner, carrier))
+	{
+	    mouse_carrier_cancel(owner, carrier);
+	    status = OK;
+	    break;
+	}
+	allocate = extra > 0 && !(carrier->offset == 0 && extra <= buf->tb_off);
+#ifdef FEAT_EVAL
+	allocate = allocate || mouse_publish_force_for_testing;
+#endif
+	if (allocate)
+	{
+	    int margin = 5 * (MAXMAPLEN + 4);
+	    if (buf->tb_len > INT_MAX - margin - (extra > 0 ? extra : 0))
+	    {
+		status = FAIL;
+		break;
+	    }
+	    capacity = buf->tb_len + (extra > 0 ? extra : 0) + margin;
+	    if ((size_t)capacity > (size_t)INT_MAX / sizeof(input_origin_T))
+	    {
+		status = FAIL;
+		break;
+	    }
+	    bytes = alloc_id(capacity, aid_mouse_publish_bytes);
+	    if (bytes != NULL)
+		flags = alloc_id(capacity, aid_mouse_publish_flags);
+	    if (flags != NULL)
+		origins = (input_origin_T *)alloc_id(
+			capacity * sizeof(input_origin_T), aid_mouse_publish_origins);
+#ifdef FEAT_EVAL
+	    if (mouse_publish_flush_for_testing)
+	    {
+		mouse_publish_flush_for_testing = FALSE;
+		flush_buffers(FLUSH_MINIMAL);
+	    }
+	    if (mouse_publish_callback_for_testing)
+	    {
+		int busy = vgetc_busy;
+		mouse_publish_callback_for_testing = FALSE;
+		vgetc_busy = 0;
+		do_cmdline_cmd((char_u *)"call NativePublishCallback()");
+		vgetc_busy = busy;
+	    }
+#endif
+	}
+	// No borrowed pointer or pre-recovery geometry is used below this point.
+	if (carrier->state != MC_DECODED_READY || owner->tbo_closed)
+	{
+	    status = OK;
+	    break;
+	}
+	if (!mouse_carrier_valid(owner, carrier))
+	{
+	    mouse_carrier_cancel(owner, carrier);
+	    status = OK;
+	    break;
+	}
+	if (allocate && origins == NULL)
+	{
+	    status = FAIL;
+	    break;
+	}
+	offset = carrier->offset;
+	oldoff = buf->tb_off;
+	newoff = allocate ? MAXMAPLEN + 4 : oldoff;
+	if (!allocate && extra > 0)
+	    newoff -= extra;
+	else if (!allocate && extra < 0)
+	{
+	    if (offset == 0 && buf->tb_buflen - (oldoff - extra) >= 3 * MAXMAPLEN + 3)
+		newoff -= extra;
+	    else if (oldoff > MAXMAPLEN)
+		newoff = MAXMAPLEN;
+	}
+	if (allocate && buf->tb_len + extra > capacity - newoff - 1)
+	{
+	    vim_free(bytes);
+	    vim_free(flags);
+	    vim_free(origins);
+	    bytes = flags = NULL;
+	    origins = NULL;
+	    status = FAIL;
+	    continue;
+	}
+	status = OK;
+	if (!allocate)
+	{
+	    bytes = buf->tb_buf;
+	    flags = buf->tb_noremap;
+	    origins = owner->tbo_origins;
+	}
+	// Dispositions and destination ownership are committed without callbacks.
+	mouse_event_ref(carrier->mouse_event);
+	link = &owner->tbo_carriers;
+	while (*link != NULL)
+	{
+	    mouse_carrier_T *other = *link;
+	    if (other == carrier)
+		link = &other->next;
+	    else if (other->offset < offset + carrier->consumed
+		    && other->offset + other->coverage > offset)
+	    {
+		mouse_carrier_spend(other, INT_MAX, 0);
+		mouse_carrier_discard(other);
+		other->dropped = true;
+		other->owner = NULL;
+		*link = other->next;
+		other->next = NULL;
+		mouse_carrier_unref(other);
+	    }
+	    else
+	    {
+		if (other->offset >= offset + carrier->consumed)
+		    other->offset += extra;
+		link = &other->next;
+	    }
+	}
+	tail = buf->tb_len - offset - carrier->consumed;
+	input_origins_unref(owner->tbo_origins + oldoff + offset,
+							carrier->consumed, true);
+	mch_memmove(bytes + newoff, buf->tb_buf + oldoff, offset);
+	mch_memmove(flags + newoff, buf->tb_noremap + oldoff, offset);
+	mch_memmove(origins + newoff, owner->tbo_origins + oldoff,
+						offset * sizeof(input_origin_T));
+	if (extra > 0)
+	{
+	    vim_memset(flags + newoff + offset, RM_YES, extra);
+	    mch_memmove(flags + newoff + offset + extra,
+			buf->tb_noremap + oldoff + offset, carrier->consumed);
+	}
+	else
+	    mch_memmove(flags + newoff + offset,
+			buf->tb_noremap + oldoff + offset - extra, carrier->result_len);
+	mch_memmove(bytes + newoff + offset + carrier->result_len,
+		buf->tb_buf + oldoff + offset + carrier->consumed, tail + 1);
+	mch_memmove(flags + newoff + offset + carrier->result_len,
+		buf->tb_noremap + oldoff + offset + carrier->consumed, tail);
+	mch_memmove(origins + newoff + offset + carrier->result_len,
+		owner->tbo_origins + oldoff + offset + carrier->consumed,
+		tail * sizeof(input_origin_T));
+	mch_memmove(bytes + newoff + offset, carrier->result, carrier->result_len);
+	projected = carrier->packets[carrier->survivor].origin;
+	projected.spent = true;
+	projected.literal = false;
+	projected.mouse_event = carrier->mouse_event;
+	projected.mouse_link = carrier->mouse_event->origin;
+	projected.mouse_producer = false;
+	projected.mouse_native = false;
+	for (int i = 0; i < carrier->result_len; ++i)
+	{
+	    origins[newoff + offset + i] = projected;
+	    input_origin_ref(&origins[newoff + offset + i]);
+	}
+	input_origin_identity(origins + newoff + offset, carrier->result_len);
+	for (int i = 0; i < carrier->result_len; ++i)
+	    carrier->result_ids[i] = origins[newoff + offset + i].identity;
+	if (extra > 0)
+	{
+	    if (buf->tb_maplen > offset)
+		buf->tb_maplen += extra;
+	    if (buf->tb_silent > offset)
+	    {
+		buf->tb_silent += extra;
+		if (owner == typebuf_owner)
+		    cmd_silent = TRUE;
+	    }
+	    if (buf->tb_no_abbr_cnt && offset == 0)
+		buf->tb_no_abbr_cnt += extra;
+	}
+	else if (extra < 0)
+	{
+	    buf->tb_maplen = typebuf_count_delete(buf->tb_maplen, offset, -extra);
+	    buf->tb_silent = typebuf_count_delete(buf->tb_silent, offset, -extra);
+	    buf->tb_no_abbr_cnt = typebuf_count_delete(buf->tb_no_abbr_cnt, offset, -extra);
+#if defined(FEAT_CLIENTSERVER) || defined(FEAT_EVAL)
+	    if (owner == typebuf_owner)
+		typebuf_was_filled = FALSE;
+#endif
+	}
+	if (extra != 0 && ++buf->tb_change_cnt == 0)
+	    buf->tb_change_cnt = 1;
+	buf->tb_len += extra;
+	buf->tb_off = newoff;
+	if (allocate)
+	{
+	    oldbytes = buf->tb_buf;
+	    oldflags = buf->tb_noremap;
+	    oldorigins = owner->tbo_origins;
+	    buf->tb_buf = bytes;
+	    buf->tb_noremap = flags;
+	    owner->tbo_origins = origins;
+	    buf->tb_buflen = capacity;
+	}
+	bytes = flags = NULL;
+	origins = NULL;
+	carrier->coverage = carrier->result_len;
+	carrier->view_start = 0;
+	carrier->state = MC_PUBLISHED;
+	carrier->disposition = MC_DELIVERED;
+	mouse_event_unref(carrier->mouse_event);
+	if (oldbytes != typebuf_init)
+	    vim_free(oldbytes);
+	if (oldflags != noremapbuf_init)
+	    vim_free(oldflags);
+	if (oldorigins != originbuf_init)
+	    vim_free(oldorigins);
+#ifdef FEAT_EVAL
+	++mouse_publish_count;
+#endif
+	if (carrier->coverage == 0)
+	{
+	    link = mouse_carrier_link(owner, carrier);
+	    *link = carrier->next;
+	    carrier->next = NULL;
+	    carrier->owner = NULL;
+	    carrier->dropped = true;
+	    mouse_carrier_unref(carrier);
+	}
+	break;
+    }
+    vim_free(bytes);
+    vim_free(flags);
+    vim_free(origins);
+    typebuf_owner_unref(owner);
+    mouse_carrier_unref(carrier);
+    return status;
+}
+
+/* Normalize the authoritative queue before any mapping or byte observation. */
+    int
+typebuf_normalize(void)
+{
+    typebuf_owner_T *owner = typebuf_owner;
+    mouse_carrier_T *carrier;
+
+    for (carrier = owner->tbo_carriers; carrier != NULL; carrier = carrier->next)
+    {
+	if (carrier->decoding)
+	    return FAIL;
+	if (carrier->state == MC_DECODED_READY)
+	{
+	    if (mouse_carrier_publish(carrier) == FAIL)
+		return FAIL;
+	    // Publication can reenter, change owners, or remove this list node.
+	    return KEYLEN_CACHE_RETRY;
+	}
+    }
+    for (carrier = owner->tbo_carriers; carrier != NULL; carrier = carrier->next)
+	if (carrier->state == MC_PUBLISHED && carrier->offset == 0)
+	{
+	    mouse_row = carrier->row;
+	    mouse_col = carrier->col;
+	    break;
+	}
+    return OK;
+}
+
+    static mouse_event_T *
+mouse_logical_event(int key, mouse_link_T *before, mouse_link_T *after,
+	mouse_event_T *transfer)
+{
+    mouse_event_T *event;
+    int click = false;
+    int drag = false;
+
+    if (transfer != NULL && transfer->key == key)
+    {
+	mouse_event_hold(transfer);
+	return transfer;
+    }
+    event = ALLOC_CLEAR_ONE_ID(mouse_event_T, aid_mouse_event);
+    if (event == NULL)
+	return NULL;
+    event->refs = 1;
+    event->key = key;
+#ifdef FEAT_EVAL
+    ++mouse_event_count;
+#endif
+    get_mouse_button(KEY2TERMCAP1(key), &click, &drag);
+    if (click)
+    {
+	event->press = mouse_episode_new();
+	if (event->press == NULL)
+	{
+	    mouse_event_drop(event);
+	    return NULL;
+	}
+	mouse_link_set(after, MPR_EPISODE, event->press);
+	event->origin = after;
+	mouse_link_ref(after);
+    }
+    else
+    {
+	event->origin = before;
+	mouse_link_ref(before);
+    }
+    return event;
+}
+
+    static void
+mouse_plan_free(input_origin_T *plan, int len)
+{
+    if (plan == NULL)
+	return;
+    for (int i = 0; i < len; ++i)
+	input_origin_unref(&plan[i], false);
+    vim_free(plan);
+}
+
+/* Only complete encoded logical mouse events introduce event identities. */
+    static input_origin_T *
+mouse_plan(char_u *str, int len, mouse_link_T *capture, mouse_event_T *transfer,
+	bool native, input_origin_T *given)
+{
+    input_origin_T *plan;
+    mouse_link_T *current = capture == NULL ? &mouse_unknown : capture;
+
+    if ((size_t)len > INT_MAX / sizeof(input_origin_T))
+	return NULL;
+    plan = (input_origin_T *)alloc_id(len * sizeof(input_origin_T), aid_mouse_event_plan);
+    if (plan == NULL)
+	return NULL;
+    vim_memset(plan, 0, len * sizeof(input_origin_T));
+    mouse_link_ref(current);
+    for (int i = 0; i < len; )
+    {
+	int keypos = i;
+	if (i + 5 < len && str[i] == K_SPECIAL && str[i + 1] == KS_MODIFIER
+		&& str[i + 3] == K_SPECIAL)
+	    keypos += 3;
+	if (keypos + 2 < len && str[keypos] == K_SPECIAL
+		&& is_mouse_key(TERMCAP2KEY(str[keypos + 1], str[keypos + 2])))
+	{
+	    int click = false;
+	    int drag = false;
+	    int key = TERMCAP2KEY(str[keypos + 1], str[keypos + 2]);
+	    mouse_event_T *forward = transfer != NULL && transfer->key == key
+							    ? transfer : NULL;
+	    if (given != NULL && given[keypos].mouse_event != NULL)
+		forward = given[keypos].mouse_event;
+	    mouse_link_T *after;
+	    get_mouse_button(KEY2TERMCAP1(key), &click, &drag);
+	    after = forward != NULL ? forward->origin
+		: click ? mouse_press_point(current) : current;
+	    if (forward != NULL || after == current)
+		mouse_link_ref(after);
+	    mouse_event_T *event = mouse_logical_event(
+		    key, current, after, forward);
+	    if (event == NULL)
+	    {
+		if (click && forward == NULL)
+		    mouse_link_set(after, MPR_ORPHAN, NULL);
+		mouse_link_unref(after);
+		mouse_link_unref(current);
+		mouse_plan_free(plan, len);
+		return NULL;
+	    }
+	    for (int j = i; j < keypos + 3; ++j)
+	    {
+		plan[j].mouse_event = event;
+		plan[j].mouse_link = after;
+		input_origin_ref(&plan[j]);
+	    }
+	    mouse_event_drop(event);
+	    if (!click && !drag && mouse_frontier == current)
+	    {
+		mouse_link_unref(mouse_frontier);
+		mouse_frontier = &mouse_orphan;
+	    }
+	    if (!click && !drag)
+	    {
+		mouse_link_unref(after);
+		after = &mouse_orphan;
+	    }
+	    mouse_link_unref(current);
+	    current = after;
+	    i = keypos + 3;
+	}
+	else
+	{
+	    if (given != NULL)
+	    {
+		plan[i] = given[i];
+		plan[i].mouse_producer = false;
+		input_origin_ref(&plan[i]);
+	    }
+	    else
+	    {
+		mouse_link_T *point = mouse_capture_at(current,
+				native && (str[i] == ESC || str[i] == CSI));
+		plan[i].mouse_link = point;
+		plan[i].mouse_producer = point != &mouse_unknown;
+		plan[i].mouse_native = native;
+		if (plan[i].mouse_producer)
+		    ++point->producers;
+		mouse_link_unref(current);
+		current = point;
+		mouse_link_ref(current);
+	    }
+	    ++i;
+	}
+    }
+    mouse_link_unref(current);
+    return plan;
+}
+
     int
 noremap_keys(void)
 {
@@ -1059,12 +2667,15 @@ noremap_keys(void)
  * return FAIL for failure, OK otherwise
  */
     int
-ins_typebuf(
+ins_typebuf_impl(
     char_u	*str,
     int		noremap,
     int		offset,
     int		nottyped,
-    int		silent)
+    int		silent,
+    mouse_link_T *capture,
+    mouse_event_T *transfer,
+    input_origin_T *given)
 {
     char_u	*s1, *s2;
     int		newlen;
@@ -1073,6 +2684,10 @@ ins_typebuf(
     int		newoff;
     int		val;
     int		nrm;
+    input_origin_T *origins;
+    input_origin_T *plan = NULL;
+    typebuf_owner_T *plan_owner;
+    int plan_count;
 
     init_typebuf();
     if (++typebuf.tb_change_cnt == 0)
@@ -1080,6 +2695,22 @@ ins_typebuf(
     state_no_longer_safe("ins_typebuf()");
 
     addlen = (int)STRLEN(str);
+    plan_owner = typebuf_owner;
+    plan_count = typebuf.tb_change_cnt;
+    typebuf_owner_ref(plan_owner);
+    if (addlen > 0)
+    {
+	if (mouse_input_prepare(addlen) == OK)
+	    plan = mouse_plan(str, addlen, capture, transfer, !nottyped, given);
+	if (plan == NULL || typebuf_owner != plan_owner || plan_owner->tbo_closed
+		|| typebuf.tb_change_cnt != plan_count)
+	{
+	    mouse_plan_free(plan, addlen);
+	    typebuf_owner_unref(plan_owner);
+	    return FAIL;
+	}
+    }
+    typebuf_owner_unref(plan_owner);
 
     if (offset == 0 && addlen <= typebuf.tb_off)
     {
@@ -1116,18 +2747,47 @@ ins_typebuf(
 	    // string is getting too long for a 32 bit int
 	    emsg(_(e_command_too_complex));    // also calls flush_buffers
 	    setcursor();
+	    mouse_plan_free(plan, addlen);
 	    return FAIL;
 	}
 	newlen = typebuf.tb_len + extra;
-	s1 = alloc(newlen);
-	if (s1 == NULL)		    // out of memory
-	    return FAIL;
-	s2 = alloc(newlen);
-	if (s2 == NULL)		    // out of memory
+	if ((size_t)newlen > (size_t)INT_MAX / sizeof(input_origin_T))
 	{
-	    vim_free(s1);
+	    mouse_plan_free(plan, addlen);
 	    return FAIL;
 	}
+	typebuf_owner_T *owner = typebuf_owner;
+	int change_cnt = typebuf.tb_change_cnt;
+	typebuf_owner_ref(owner);
+	s1 = alloc(newlen);
+	if (s1 == NULL)		    // out of memory
+	{
+	    typebuf_owner_unref(owner);
+	    mouse_plan_free(plan, addlen);
+	    return FAIL;
+	}
+	s2 = alloc(newlen);
+	origins = s2 == NULL ? NULL : (input_origin_T *)alloc_id(
+			newlen * sizeof(input_origin_T), aid_typebuf_origins);
+	if (origins == NULL || owner != typebuf_owner || owner->tbo_closed
+		|| typebuf.tb_change_cnt != change_cnt)
+	{
+	    vim_free(s1);
+	    vim_free(s2);
+	    vim_free(origins);
+	    typebuf_owner_unref(owner);
+	    mouse_plan_free(plan, addlen);
+	    return FAIL;
+	}
+	mch_memmove(origins + newoff, owner->tbo_origins + typebuf.tb_off,
+					  offset * sizeof(input_origin_T));
+	mch_memmove(origins + newoff + offset + addlen,
+		owner->tbo_origins + typebuf.tb_off + offset,
+		(typebuf.tb_len - offset) * sizeof(input_origin_T));
+	if (owner->tbo_origins != originbuf_init)
+	    vim_free(owner->tbo_origins);
+	owner->tbo_origins = origins;
+	typebuf_owner_unref(owner);
 	typebuf.tb_buflen = newlen;
 
 	// copy the old chars, before the insertion point
@@ -1155,6 +2815,21 @@ ins_typebuf(
 
 	typebuf.tb_off = newoff;
     }
+    typebuf_native_insert(addlen, offset);
+    input_origin_unknown(typebuf_owner->tbo_origins + typebuf.tb_off + offset,
+	    addlen);
+    for (int i = 0; i < addlen; ++i)
+    {
+	input_origin_T *origin = &typebuf_owner->tbo_origins[typebuf.tb_off + offset + i];
+	origin->mouse_event = plan[i].mouse_event;
+	origin->mouse_link = plan[i].mouse_link;
+	origin->mouse_producer = plan[i].mouse_producer;
+	origin->mouse_native = plan[i].mouse_native;
+	plan[i].mouse_event = NULL;
+	plan[i].mouse_link = NULL;
+	plan[i].mouse_producer = false;
+    }
+    mouse_plan_free(plan, addlen);
     typebuf.tb_len += addlen;
 
     // If noremap == REMAP_SCRIPT: do remap script-local mappings.
@@ -1199,6 +2874,42 @@ ins_typebuf(
     return OK;
 }
 
+    int
+ins_typebuf_provenance(char_u *str, int noremap, int offset, int nottyped,
+	int silent, mouse_link_T *capture, mouse_event_T *transfer)
+{
+    int result;
+
+    mouse_link_ref(capture);
+    mouse_event_ref(transfer);
+    result = ins_typebuf_impl(str, noremap, offset, nottyped, silent, capture, transfer, NULL);
+    mouse_event_unref(transfer);
+    mouse_link_unref(capture);
+    return result;
+}
+
+    int
+ins_typebuf_mouse(mouse_string_T *string, int noremap, int offset, int nottyped, int silent)
+{
+    mouse_link_T *capture = mouse_frontier;
+    int result;
+
+    mouse_string_ref(string);
+    mouse_link_ref(capture);
+    result = ins_typebuf_impl(string->bytes, noremap, offset, nottyped, silent,
+					capture, NULL, string->origins);
+    mouse_link_unref(capture);
+    mouse_string_unref(string);
+    return result;
+}
+
+    int
+ins_typebuf(char_u *str, int noremap, int offset, int nottyped, int silent)
+{
+    return ins_typebuf_provenance(str, noremap, offset, nottyped, silent,
+							mouse_frontier, NULL);
+}
+
 /*
  * Put character "c" back into the typeahead buffer.
  * Can be used for a character obtained by vgetc() that needs to be put back.
@@ -1213,7 +2924,8 @@ ins_char_typebuf(int c, int modifiers)
     int		len = special_to_buf(c, modifiers, TRUE, buf);
 
     buf[len] = NUL;
-    (void)ins_typebuf(buf, KeyNoremap, 0, !KeyTyped, cmd_silent);
+    (void)ins_typebuf_provenance(buf, KeyNoremap, 0, !KeyTyped, cmd_silent,
+						mouse_input_link, mouse_input_event);
     return len;
 }
 
@@ -1225,6 +2937,8 @@ ins_char_typebuf(int c, int modifiers)
  * changed it was reallocated and the old pointer can no longer be used.
  * Or "typebuf.tb_off" may have been changed and we would overwrite characters
  * that was just added.
+ * Pending asynchronous input also makes this return TRUE.  For synchronous
+ * allocation revalidation, compare the owner and change counter directly.
  */
     int
 typebuf_changed(
@@ -1267,6 +2981,9 @@ del_typebuf(int len, int offset)
     if (len == 0)
 	return;		// nothing to do
 
+    typebuf_native_delete(len, offset);
+    input_origins_unref(typebuf_owner->tbo_origins + typebuf.tb_off + offset,
+							   len, mouse_read_transfer);
     typebuf.tb_len -= len;
 
     /*
@@ -1290,6 +3007,9 @@ del_typebuf(int len, int offset)
 			     typebuf.tb_buf + typebuf.tb_off, (size_t)offset);
 	    mch_memmove(typebuf.tb_noremap + MAXMAPLEN,
 			 typebuf.tb_noremap + typebuf.tb_off, (size_t)offset);
+	    mch_memmove(typebuf_owner->tbo_origins + MAXMAPLEN,
+		    typebuf_owner->tbo_origins + typebuf.tb_off,
+		    offset * sizeof(input_origin_T));
 	    typebuf.tb_off = MAXMAPLEN;
 	}
 	// adjust typebuf.tb_buf (include the NUL at the end)
@@ -1298,8 +3018,11 @@ del_typebuf(int len, int offset)
 				       (size_t)(typebuf.tb_len - offset + 1));
 	// adjust typebuf.tb_noremap[]
 	mch_memmove(typebuf.tb_noremap + typebuf.tb_off + offset,
-						 typebuf.tb_noremap + i + len,
+					 typebuf.tb_noremap + i + len,
 					   (size_t)(typebuf.tb_len - offset));
+	mch_memmove(typebuf_owner->tbo_origins + typebuf.tb_off + offset,
+		typebuf_owner->tbo_origins + i + len,
+		(typebuf.tb_len - offset) * sizeof(input_origin_T));
     }
 
     if (typebuf.tb_maplen > offset)		// adjust tb_maplen
@@ -1406,7 +3129,7 @@ ret_false:
  * If recording is on put the character in the record buffer.
  */
     static void
-gotchars(char_u *chars, int len)
+gotchars(char_u *chars, int len, input_origin_T *origins)
 {
     char_u		*s = chars;
     size_t		i;
@@ -1415,6 +3138,15 @@ gotchars(char_u *chars, int len)
 
     while (todo-- > 0)
     {
+	if (state.buflen == 0)
+	{
+	    mouse_event_unref(mouse_record_pending_event);
+	    mouse_link_unref(mouse_record_pending_link);
+	    mouse_record_pending_event = origins == NULL ? NULL : origins[len - todo - 1].mouse_event;
+	    mouse_record_pending_link = origins == NULL ? NULL : origins[len - todo - 1].mouse_link;
+	    mouse_event_ref(mouse_record_pending_event);
+	    mouse_link_ref(mouse_record_pending_link);
+	}
 	if (!gotchars_add_byte(&state, *s++))
 	    continue;
 
@@ -1425,11 +3157,19 @@ gotchars(char_u *chars, int len)
 	if (reg_recording != 0)
 	{
 	    state.buf[state.buflen] = NUL;
+	    mouse_record_event = mouse_record_pending_event;
+	    mouse_record_link = mouse_record_pending_link;
 	    add_buff(&recordbuff, state.buf, (long)state.buflen);
+	    mouse_record_event = NULL;
+	    mouse_record_link = NULL;
 	    // remember how many chars were last recorded
 	    last_recorded_len += state.buflen;
 	}
 	state.buflen = 0;
+	mouse_event_unref(mouse_record_pending_event);
+	mouse_link_unref(mouse_record_pending_link);
+	mouse_record_pending_event = NULL;
+	mouse_record_pending_link = NULL;
     }
 
     may_sync_undo();
@@ -1451,7 +3191,7 @@ gotchars(char_u *chars, int len)
 gotchars_ignore(void)
 {
     char_u nop_buf[3] = { K_SPECIAL, KS_EXTRA, KE_IGNORE };
-    gotchars(nop_buf, 3);
+    gotchars(nop_buf, 3, NULL);
 }
 
 /*
@@ -1487,66 +3227,158 @@ may_sync_undo(void)
 }
 
 /*
- * Make "typebuf" empty and allocate new buffers.
- * Returns FAIL when out of memory.
+ * Keep an owner alive independently of its active or saved queue handle.
  */
-    static int
-alloc_typebuf(void)
+    void
+typebuf_owner_ref(typebuf_owner_T *owner)
 {
-    typebuf.tb_buf = alloc(TYPELEN_INIT);
-    typebuf.tb_noremap = alloc(TYPELEN_INIT);
-    if (typebuf.tb_buf == NULL || typebuf.tb_noremap == NULL)
-    {
-	free_typebuf();
-	return FAIL;
-    }
-    typebuf.tb_buflen = TYPELEN_INIT;
-    typebuf.tb_off = MAXMAPLEN + 4;  // can insert without realloc
-    typebuf.tb_len = 0;
-    typebuf.tb_maplen = 0;
-    typebuf.tb_silent = 0;
-    typebuf.tb_no_abbr_cnt = 0;
-    if (++typebuf.tb_change_cnt == 0)
-	typebuf.tb_change_cnt = 1;
-#if defined(FEAT_CLIENTSERVER) || defined(FEAT_EVAL)
-    typebuf_was_filled = FALSE;
-#endif
-    return OK;
+    if (owner != NULL)
+	++owner->tbo_refcount;
 }
 
 /*
- * Free the buffers of "typebuf".
+ * Closing releases storage even when a retained reference keeps the owner
+ * object alive.  A closed owner must not be used for input publication.
  */
     static void
-free_typebuf(void)
+typebuf_owner_close(typebuf_owner_T *owner)
 {
-    if (typebuf.tb_buf == typebuf_init)
-	internal_error("Free typebuf 1");
-    else
-	VIM_CLEAR(typebuf.tb_buf);
-    if (typebuf.tb_noremap == noremapbuf_init)
-	internal_error("Free typebuf 2");
-    else
-	VIM_CLEAR(typebuf.tb_noremap);
+    typebuf_T *buf;
+
+    if (owner == NULL || owner->tbo_closed)
+	return;
+    owner->tbo_closed = true;
+    input_origins_unref(owner->tbo_origins + owner->tbo_typebuf.tb_off,
+						 owner->tbo_typebuf.tb_len, false);
+    while (owner->tbo_carriers != NULL)
+    {
+	mouse_carrier_T *carrier = owner->tbo_carriers;
+	owner->tbo_carriers = carrier->next;
+	carrier->owner = NULL;
+	carrier->next = NULL;
+	carrier->dropped = true;
+	mouse_carrier_discard(carrier);
+	mouse_carrier_unref(carrier);
+    }
+    if (owner->tbo_origins != originbuf_init)
+	vim_free(owner->tbo_origins);
+    owner->tbo_origins = NULL;
+    buf = &owner->tbo_typebuf;
+    if (buf->tb_buf != typebuf_init)
+	vim_free(buf->tb_buf);
+    if (buf->tb_noremap != noremapbuf_init)
+	vim_free(buf->tb_noremap);
+    buf->tb_buf = NULL;
+    buf->tb_noremap = NULL;
+    buf->tb_buflen = 0;
+    buf->tb_off = 0;
+    buf->tb_len = 0;
+    buf->tb_maplen = 0;
+    buf->tb_silent = 0;
+    buf->tb_no_abbr_cnt = 0;
+}
+
+    void
+typebuf_owner_unref(typebuf_owner_T *owner)
+{
+    if (owner != NULL && --owner->tbo_refcount == 0)
+    {
+	typebuf_owner_close(owner);
+	if (owner != &initial_typebuf_owner)
+	{
+#ifdef FEAT_EVAL
+	    --typebuf_owner_count;
+#endif
+	    vim_free(owner);
+	}
+    }
+}
+
+/*
+ * Prepare an empty owner without modifying the current one.  Allocation
+ * recovery may change current input; do not take a header snapshot here.
+ */
+    static typebuf_owner_T *
+alloc_typebuf_owner(void)
+{
+    typebuf_owner_T *owner;
+#ifdef FEAT_EVAL
+    static unsigned int next_test_id = 0;
+#endif
+
+    owner = ALLOC_CLEAR_ONE_ID(typebuf_owner_T, aid_typebuf_owner);
+    if (owner == NULL)
+	return NULL;
+    owner->tbo_refcount = 1;
+#ifdef FEAT_EVAL
+    owner->tbo_test_id = ++next_test_id;
+    ++typebuf_owner_count;
+    if (typebuf_prepare_flush_for_testing)
+    {
+	typebuf_prepare_flush_for_testing = FALSE;
+	flush_buffers(FLUSH_MINIMAL);
+    }
+#endif
+    owner->tbo_typebuf.tb_buf = alloc_id(TYPELEN_INIT, aid_typebuf_buffer);
+    if (owner->tbo_typebuf.tb_buf != NULL)
+	owner->tbo_typebuf.tb_noremap = alloc_id(TYPELEN_INIT,
+							 aid_typebuf_noremap);
+    if (owner->tbo_typebuf.tb_noremap != NULL)
+	owner->tbo_origins = (input_origin_T *)alloc_id(
+		TYPELEN_INIT * sizeof(input_origin_T), aid_typebuf_origins);
+    if (owner->tbo_typebuf.tb_buf == NULL
+		|| owner->tbo_typebuf.tb_noremap == NULL
+		|| owner->tbo_origins == NULL)
+    {
+	typebuf_owner_unref(owner);
+	return NULL;
+    }
+    owner->tbo_typebuf.tb_buflen = TYPELEN_INIT;
+    owner->tbo_typebuf.tb_off = MAXMAPLEN + 4;
+    owner->tbo_typebuf.tb_buf[owner->tbo_typebuf.tb_off] = NUL;
+    return owner;
+}
+
+/*
+ * Switch only after all allocations are finished.  Seed the new counter from
+ * the current owner, including any changes made during allocation recovery.
+ */
+    static void
+use_typebuf_owner(typebuf_owner_T *owner)
+{
+    owner->tbo_typebuf.tb_change_cnt = typebuf.tb_change_cnt;
+    if (++owner->tbo_typebuf.tb_change_cnt == 0)
+	owner->tbo_typebuf.tb_change_cnt = 1;
+    typebuf_owner = owner;
+#if defined(FEAT_CLIENTSERVER) || defined(FEAT_EVAL)
+    typebuf_was_filled = FALSE;
+#endif
 }
 
 /*
  * When doing ":so! file", the current typeahead needs to be saved, and
  * restored when "file" has been read completely.
  */
-static typebuf_T saved_typebuf[NSCRIPT];
+static typebuf_owner_T *saved_typebuf[NSCRIPT];
 
     int
 save_typebuf(void)
 {
+    typebuf_owner_T *owner;
+
     init_typebuf();
-    saved_typebuf[curscript] = typebuf;
-    // If out of memory: restore typebuf and close file.
-    if (alloc_typebuf() == FAIL)
+    owner = alloc_typebuf_owner();
+    if (owner == NULL)
     {
-	closescript();
+	// No owner was switched.  Close only the newly opened script.
+	fclose(scriptin[curscript]);
+	scriptin[curscript] = NULL;
+	if (curscript > 0)
+	    --curscript;
 	return FAIL;
     }
+    saved_typebuf[curscript] = typebuf_owner;
+    use_typebuf_owner(owner);
     return OK;
 }
 
@@ -1555,6 +3387,8 @@ static int old_mod_mask;	// mod_mask for ungotten character
 static int old_mouse_row;	// mouse_row related to old_char
 static int old_mouse_col;	// mouse_col related to old_char
 static int old_KeyStuffed;	// whether old_char was stuffed
+static mouse_event_T *old_mouse_event;
+static mouse_link_T *old_mouse_link;
 
 static int can_get_old_char(void)
 {
@@ -1564,18 +3398,53 @@ static int can_get_old_char(void)
 }
 
 /*
- * Save all three kinds of typeahead, so that the user must type at a prompt.
+ * Prepare all storage before a caller obtains a movable save-stack slot.
+ * Until save_prepared_typeahead(), save_typebuf holds the prepared new owner.
+ */
+    int
+prepare_typeahead(tasave_T *tp)
+{
+    vim_memset(tp, 0, sizeof(*tp));
+    tp->save_typebuf = alloc_typebuf_owner();
+    if (tp->save_typebuf == NULL)
+	return FAIL;
+#ifdef USE_INPUT_BUF
+    tp->save_inputbuf = alloc_input_buf();
+    if (tp->save_inputbuf == NULL)
+    {
+	discard_typeahead(tp);
+	return FAIL;
+    }
+#endif
+    return OK;
+}
+
+/*
+ * Save current input with no allocation or callback between capture and the
+ * owner switch.  The destination must be selected after prepare_typeahead().
  */
     void
-save_typeahead(tasave_T *tp)
+save_prepared_typeahead(tasave_T *tp)
 {
-    tp->save_typebuf = typebuf;
-    tp->typebuf_valid = (alloc_typebuf() == OK);
-    if (!tp->typebuf_valid)
-	typebuf = tp->save_typebuf;
+    typebuf_owner_T *owner = tp->save_typebuf;
+
+    tp->save_typebuf = typebuf_owner;
+    use_typebuf_owner(owner);
+    tp->typebuf_valid = TRUE;
 
     tp->old_char = old_char;
     tp->old_mod_mask = old_mod_mask;
+    tp->old_mouse_event = old_mouse_event;
+    tp->old_mouse_link = old_mouse_link;
+    tp->old_mouse_row = old_mouse_row;
+    tp->old_mouse_col = old_mouse_col;
+    old_mouse_event = NULL;
+    old_mouse_link = NULL;
+    tp->input_mouse_event = mouse_input_event;
+    tp->input_mouse_link = mouse_input_link;
+    mouse_event_ref(tp->input_mouse_event);
+    mouse_link_ref(tp->input_mouse_link);
+    mouse_input_set(NULL, NULL);
     old_char = -1;
 
     tp->save_readbuf1 = readbuf1;
@@ -1583,8 +3452,48 @@ save_typeahead(tasave_T *tp)
     tp->save_readbuf2 = readbuf2;
     readbuf2.bh_first.b_next = NULL;
 #ifdef USE_INPUT_BUF
-    tp->save_inputbuf = get_input_buf();
+    get_input_buf(tp->save_inputbuf);
 #endif
+}
+
+    void
+save_typeahead(tasave_T *tp)
+{
+    if (prepare_typeahead(tp) == OK)
+	save_prepared_typeahead(tp);
+}
+
+/*
+ * Dispose of an unused preparation or saved input without changing current
+ * ownership.  Used for preparation failures and final teardown.
+ */
+    void
+discard_typeahead(tasave_T *tp)
+{
+    if (tp->save_typebuf != NULL)
+    {
+	typebuf_owner_close(tp->save_typebuf);
+	typebuf_owner_unref(tp->save_typebuf);
+	tp->save_typebuf = NULL;
+    }
+    if (tp->typebuf_valid)
+    {
+	mouse_event_unref(tp->old_mouse_event);
+	mouse_link_unref(tp->old_mouse_link);
+	mouse_event_unref(tp->input_mouse_event);
+	mouse_link_unref(tp->input_mouse_link);
+	tp->old_mouse_event = NULL;
+	tp->old_mouse_link = NULL;
+	tp->input_mouse_event = NULL;
+	tp->input_mouse_link = NULL;
+	free_buff(&tp->save_readbuf1);
+	free_buff(&tp->save_readbuf2);
+    }
+#ifdef USE_INPUT_BUF
+    free_input_buf(tp->save_inputbuf);
+    tp->save_inputbuf = NULL;
+#endif
+    tp->typebuf_valid = FALSE;
 }
 
 /*
@@ -1595,14 +3504,32 @@ save_typeahead(tasave_T *tp)
     void
 restore_typeahead(tasave_T *tp, int overwrite UNUSED)
 {
-    if (tp->typebuf_valid)
-    {
-	free_typebuf();
-	typebuf = tp->save_typebuf;
-    }
+    typebuf_owner_T *owner;
+
+    if (!tp->typebuf_valid)
+	return;
+    owner = typebuf_owner;
+    typebuf_owner = tp->save_typebuf;
+    tp->save_typebuf = NULL;
+    tp->typebuf_valid = FALSE;
+    typebuf_owner_close(owner);
+    typebuf_owner_unref(owner);
 
     old_char = tp->old_char;
     old_mod_mask = tp->old_mod_mask;
+    mouse_event_unref(old_mouse_event);
+    mouse_link_unref(old_mouse_link);
+    old_mouse_event = tp->old_mouse_event;
+    old_mouse_link = tp->old_mouse_link;
+    tp->old_mouse_event = NULL;
+    tp->old_mouse_link = NULL;
+    old_mouse_row = tp->old_mouse_row;
+    old_mouse_col = tp->old_mouse_col;
+    mouse_input_set(tp->input_mouse_event, tp->input_mouse_link);
+    mouse_event_unref(tp->input_mouse_event);
+    mouse_link_unref(tp->input_mouse_link);
+    tp->input_mouse_event = NULL;
+    tp->input_mouse_link = NULL;
 
     free_buff(&readbuf1);
     readbuf1 = tp->save_readbuf1;
@@ -1610,6 +3537,7 @@ restore_typeahead(tasave_T *tp, int overwrite UNUSED)
     readbuf2 = tp->save_readbuf2;
 #ifdef USE_INPUT_BUF
     set_input_buf(tp->save_inputbuf, overwrite);
+    tp->save_inputbuf = NULL;
 #endif
 }
 
@@ -1698,8 +3626,12 @@ openscript(
     static void
 closescript(void)
 {
-    free_typebuf();
-    typebuf = saved_typebuf[curscript];
+    typebuf_owner_T *owner = typebuf_owner;
+
+    typebuf_owner = saved_typebuf[curscript];
+    saved_typebuf[curscript] = NULL;
+    typebuf_owner_close(owner);
+    typebuf_owner_unref(owner);
 
     fclose(scriptin[curscript]);
     scriptin[curscript] = NULL;
@@ -1713,6 +3645,50 @@ close_all_scripts(void)
 {
     while (scriptin[0] != NULL)
 	closescript();
+}
+
+    void
+free_typeahead(void)
+{
+    typebuf_owner_T *owner = typebuf_owner;
+
+    typebuf_owner = &initial_typebuf_owner;
+    typebuf_owner_close(owner);
+    typebuf_owner_unref(owner);
+    free_buff(&readbuf1);
+    free_buff(&readbuf2);
+    vim_normal_discard_continuation();
+    free_mouse_ui();
+    mouse_input_set(NULL, NULL);
+    mouse_event_unref(mouse_byte_event);
+    mouse_link_unref(mouse_byte_link);
+    mouse_byte_event = NULL;
+    mouse_byte_link = NULL;
+    mouse_event_unref(mouse_stuff_event);
+    mouse_link_unref(mouse_stuff_link);
+    mouse_stuff_event = NULL;
+    mouse_stuff_link = NULL;
+    mouse_event_unref(old_mouse_event);
+    mouse_link_unref(old_mouse_link);
+    old_mouse_event = NULL;
+    old_mouse_link = NULL;
+    mouse_event_unref(mouse_record_pending_event);
+    mouse_link_unref(mouse_record_pending_link);
+    mouse_record_pending_event = NULL;
+    mouse_record_pending_link = NULL;
+    mouse_string_unref(recorded_mouse);
+    recorded_mouse = NULL;
+    free_buff(&recordbuff);
+    free_buff(&redobuff);
+    free_buff(&old_redobuff);
+    mouse_episode_retire(mouse_accepted_episode());
+    mouse_capture_reset(MPR_ORPHAN);
+    while (mouse_link_blocks != NULL)
+    {
+	mouse_links_T *block = mouse_link_blocks;
+	mouse_link_blocks = block->next;
+	vim_free(block);
+    }
 }
 #endif
 
@@ -1907,6 +3883,8 @@ vgetc(void)
     int		i;
     int		first_vgetorpeek = TRUE;
     int		armed_entry = vim_input_yield_arm_pending();
+    mouse_event_T *event = NULL;
+    mouse_link_T *link = NULL;
 
 #ifdef FEAT_EVAL
     // Do garbage collection when garbagecollect() was called previously and
@@ -1923,6 +3901,10 @@ vgetc(void)
     {
 	c = old_char;
 	old_char = -1;
+	event = old_mouse_event;
+	old_mouse_event = NULL;
+	link = old_mouse_link;
+	old_mouse_link = NULL;
 	mod_mask = old_mod_mask;
 	mouse_row = old_mouse_row;
 	mouse_col = old_mouse_col;
@@ -1961,6 +3943,15 @@ vgetc(void)
 		did_inc = TRUE;
 	    }
 	    c = vgetorpeek(TRUE, first_vgetorpeek);
+	    if (mouse_byte_event != NULL)
+	    {
+		mouse_event_ref(mouse_byte_event);
+		mouse_event_unref(event);
+		event = mouse_byte_event;
+	    }
+	    mouse_link_ref(mouse_byte_link);
+	    mouse_link_unref(link);
+	    link = mouse_byte_link;
 	    first_vgetorpeek = FALSE;
 	    if (did_inc)
 	    {
@@ -1974,14 +3965,18 @@ vgetc(void)
 	     * is WAITING (single slot is kept: it never spends an arm
 	     * it was not given). */
 	    if (armed_entry && !vim_input_yield_arm_pending())
+	    {
+		mouse_event_unref(event);
+		mouse_link_unref(link);
 		return NUL;
+	    }
 
 	    // Get two extra bytes for special keys, handle modifiers.
-	    if (c == K_SPECIAL
+	    if (!typebuf_was_literal && (c == K_SPECIAL
 #ifdef FEAT_GUI
 		    || c == CSI
 #endif
-	       )
+	       ))
 	    {
 		int	    save_allow_keys = allow_keys;
 
@@ -2075,7 +4070,7 @@ vgetc(void)
 	    // For a multi-byte character get all the bytes and return the
 	    // converted character.
 	    // Note: This will loop until enough bytes are received!
-	    if (has_mbyte && (n = MB_BYTE2LEN_CHECK(c)) > 1)
+	    if (!typebuf_was_literal && has_mbyte && (n = MB_BYTE2LEN_CHECK(c)) > 1)
 	    {
 		++no_mapping;
 		buf[0] = c;
@@ -2207,8 +4202,16 @@ vgetc(void)
     }
 #endif
 
+    mouse_input_set(event != NULL && event->key == c ? event : NULL,
+						 event == NULL ? link : event->origin);
 #ifdef FEAT_EVAL
+    int input_key = c;
     c = do_key_input_pre(c);
+    if (c != input_key)
+	mouse_input_set(NULL, &mouse_unknown);
+    else
+	mouse_input_set(event != NULL && event->key == c ? event : NULL,
+						 event == NULL ? link : event->origin);
 
     // Clear the next typedchars_pos
     typedchars_pos = 0;
@@ -2219,6 +4222,12 @@ vgetc(void)
     if (c != K_IGNORE)
 	state_no_longer_safe("key typed");
 
+    mouse_event_unref(mouse_byte_event);
+    mouse_link_unref(mouse_byte_link);
+    mouse_byte_event = NULL;
+    mouse_byte_link = NULL;
+    mouse_event_unref(event);
+    mouse_link_unref(link);
     return c;
 }
 
@@ -2743,6 +4752,7 @@ parse_queued_messages(void)
 
 typedef enum {
     map_result_fail,    // failed, break loop
+    map_result_cache_fail, // abort this request, retain decoded cache
     map_result_get,     // get a character from typeahead
     map_result_retry,   // try to map again
     map_result_nomatch  // no matching mapping, get char
@@ -2896,6 +4906,12 @@ handle_mapping(
 					    // then go straight to
 					    // check_termcode() in order to
 					    // consume chars.
+
+    int normalized = typebuf_normalize();
+    if (normalized == FAIL)
+	return map_result_cache_fail;
+    if (normalized == KEYLEN_CACHE_RETRY)
+	return map_result_retry;
 
     // If typeahead starts with <Plug> then remap, even for a "noremap" mapping.
     if (!in_osc && typebuf.tb_len >= 3
@@ -3121,7 +5137,8 @@ handle_mapping(
 	    // write chars to script file(s)
 	    if (mlen > typebuf.tb_maplen)
 		gotchars(typebuf.tb_buf + typebuf.tb_off + typebuf.tb_maplen,
-						     mlen - typebuf.tb_maplen);
+		    mlen - typebuf.tb_maplen,
+		    typebuf_owner->tbo_origins + typebuf.tb_off + typebuf.tb_maplen);
 
 	    del_typebuf(mlen, 0); // remove the chars
 	    set_option_value_give_err((char_u *)"paste",
@@ -3174,6 +5191,10 @@ handle_mapping(
 		keylen = check_termcode(max_mlen + 1, NULL, 0, NULL);
 	    else
 		keylen = 0;
+	    if (keylen == KEYLEN_CACHE_FAIL)
+		return map_result_cache_fail;
+	    if (keylen == KEYLEN_CACHE_RETRY)
+		return map_result_retry;
 
 	    // If no termcode matched but 'pastetoggle' matched partially
 	    // it's like an incomplete key sequence.
@@ -3292,6 +5313,25 @@ handle_mapping(
     if (keylen >= 0 && keylen <= typebuf.tb_len)
     {
 	char_u *map_str;
+	input_origin_T mapped_origin = {0};
+	mouse_event_T *mapped_event = typebuf_owner->tbo_origins[typebuf.tb_off].mouse_event;
+	mouse_link_T *mapped_link = typebuf_owner->tbo_origins[typebuf.tb_off].mouse_link;
+
+	if (mapped_event != NULL)
+	    mapped_link = mapped_event->origin;
+	else if (typebuf_owner->tbo_origins[typebuf.tb_off].mouse_producer
+		    && mapped_link != NULL && !mapped_link->settled)
+	    mapped_link = mapped_link->parent;
+	if (mapped_link == NULL)
+	    mapped_link = &mouse_unknown;
+	mouse_event_ref(mapped_event);
+	mouse_link_ref(mapped_link);
+	if (keylen > 0 && typebuf_owner->tbo_origins[
+				typebuf.tb_off + keylen - 1].mouse_producer)
+	{
+	    mapped_origin = typebuf_owner->tbo_origins[typebuf.tb_off + keylen - 1];
+	    input_origin_ref(&mapped_origin);
+	}
 
 #ifdef FEAT_EVAL
 	int	save_m_expr;
@@ -3308,7 +5348,8 @@ handle_mapping(
 	// write chars to script file(s)
 	if (keylen > typebuf.tb_maplen)
 	    gotchars(typebuf.tb_buf + typebuf.tb_off + typebuf.tb_maplen,
-						   keylen - typebuf.tb_maplen);
+		keylen - typebuf.tb_maplen,
+		typebuf_owner->tbo_origins + typebuf.tb_off + typebuf.tb_maplen);
 
 	cmd_silent = (typebuf.tb_silent > 0);
 	del_typebuf(keylen, 0);	// remove the mapped keys
@@ -3327,6 +5368,9 @@ handle_mapping(
 	    flush_buffers(FLUSH_MINIMAL);
 	    *mapdepth = 0;	// for next one
 	    *keylenp = keylen;
+	    mouse_event_unref(mapped_event);
+	    mouse_link_unref(mapped_link);
+	    input_origin_unref(&mapped_origin, false);
 	    return map_result_fail;
 	}
 
@@ -3418,6 +5462,7 @@ handle_mapping(
 	else
 	{
 	    int noremap;
+	    int map_len = (int)STRLEN(map_str);
 
 #ifdef FEAT_EVAL
 	    last_used_map = mp;
@@ -3441,8 +5486,23 @@ handle_mapping(
 		noremap = REMAP_SKIP;
 	    else
 		noremap = REMAP_YES;
-	    i = ins_typebuf(map_str, noremap,
-					 0, TRUE, cmd_silent || save_m_silent);
+	    i = ins_typebuf_provenance(map_str, noremap, 0, TRUE,
+			cmd_silent || save_m_silent, mapped_link, mapped_event);
+	    if (i == OK && map_len > 0 && mapped_origin.mouse_producer)
+	    {
+		input_origin_T *last = typebuf_owner->tbo_origins
+						+ typebuf.tb_off + map_len - 1;
+		mouse_link_T *next = last->mouse_link;
+		if (last->mouse_event != NULL)
+		{
+		    int click, drag;
+		    get_mouse_button(KEY2TERMCAP1(last->mouse_event->key),
+								&click, &drag);
+		    if (!click && !drag)
+			next = &mouse_orphan;
+		}
+		mouse_link_forward(mapped_origin.mouse_link, next);
+	    }
 #ifdef FEAT_EVAL
 	    if (save_m_expr)
 		vim_free(map_str);
@@ -3453,6 +5513,9 @@ handle_mapping(
 	vim_free(save_alt_m_keys);
 #endif
 	*keylenp = keylen;
+	mouse_event_unref(mapped_event);
+	mouse_link_unref(mapped_link);
+	input_origin_unref(&mapped_origin, i == OK);
 	if (i == FAIL)
 	    return map_result_fail;
 	return map_result_retry;
@@ -3471,6 +5534,12 @@ handle_mapping(
 vungetc(int c)
 {
     old_char = c;
+    mouse_event_ref(mouse_input_event);
+    mouse_link_ref(mouse_input_link);
+    mouse_event_unref(old_mouse_event);
+    mouse_link_unref(old_mouse_link);
+    old_mouse_event = mouse_input_event;
+    old_mouse_link = mouse_input_link;
     old_mod_mask = mod_mask;
     old_mouse_row = mouse_row;
     old_mouse_col = mouse_col;
@@ -3563,6 +5632,11 @@ vgetorpeek(int advance, int may_yield)
     int		wait_tb_len;
     int		got_typeahead = FALSE;	// consumed typeahead_char this call
     int		resumed_request = FALSE;	// entry consumed a resume token
+    bool literal = false;
+    mouse_event_T *event = NULL;
+    mouse_link_T *link = NULL;
+
+    typebuf_was_literal = false;
 
     /*
      * This function doesn't work very well when called recursively.  This may
@@ -3627,6 +5701,10 @@ vgetorpeek(int advance, int may_yield)
 	    c = read_readbuffers(advance);
 	if (c != NUL && !got_int)
 	{
+	    event = mouse_stuff_event;
+	    link = mouse_stuff_link;
+	    mouse_event_ref(event);
+	    mouse_link_ref(link);
 	    if (advance)
 	    {
 		// KeyTyped = FALSE;  When the command that stuffed something
@@ -3684,7 +5762,7 @@ vgetorpeek(int advance, int may_yield)
 			// Also record this character, it might be needed to
 			// get out of Insert mode.
 			*typebuf.tb_buf = c;
-			gotchars(typebuf.tb_buf, 1);
+			gotchars(typebuf.tb_buf, 1, NULL);
 		    }
 		    cmd_silent = FALSE;
 
@@ -3701,6 +5779,13 @@ vgetorpeek(int advance, int may_yield)
 		    if (result == map_result_retry)
 			// try mapping again
 			continue;
+		    if (result == map_result_cache_fail)
+		    {
+			// No raw representation may escape after decoder effects.
+			// A later request can realize the retained cache.
+			c = advance ? K_CANCEL : NUL;
+			break;
+		    }
 		    if (result == map_result_fail)
 		    {
 			// failed, use the outer loop
@@ -3712,7 +5797,20 @@ vgetorpeek(int advance, int may_yield)
 /*
  * get a character: 2. from the typeahead buffer
  */
+			int normalized = typebuf_normalize();
+			if (normalized == KEYLEN_CACHE_RETRY)
+			    continue;
+			if (normalized == FAIL)
+			{
+			    c = advance ? K_CANCEL : NUL;
+			    break;
+			}
 			c = typebuf.tb_buf[typebuf.tb_off];
+			literal = typebuf_owner->tbo_origins[typebuf.tb_off].literal;
+			event = typebuf_owner->tbo_origins[typebuf.tb_off].mouse_event;
+			link = typebuf_owner->tbo_origins[typebuf.tb_off].mouse_link;
+			mouse_event_ref(event);
+			mouse_link_ref(link);
 			if (advance)	// remove chars from typebuf
 			{
 			    cmd_silent = (typebuf.tb_silent > 0);
@@ -3722,12 +5820,14 @@ vgetorpeek(int advance, int may_yield)
 			    {
 				KeyTyped = TRUE;
 				// write char to script file(s)
-				gotchars(typebuf.tb_buf
-						 + typebuf.tb_off, 1);
+				gotchars(typebuf.tb_buf + typebuf.tb_off, 1,
+				    typebuf_owner->tbo_origins + typebuf.tb_off);
 			    }
 			    KeyNoremap = typebuf.tb_noremap[typebuf.tb_off]
 							    & ~RM_SIMPLIFIED;
+			    mouse_read_transfer = true;
 			    del_typebuf(1, 0);
+			    mouse_read_transfer = false;
 			}
 			break;  // got character, break the for loop
 		    }
@@ -4117,6 +6217,11 @@ vgetorpeek(int advance, int may_yield)
 	 * clears, and only its own). */
 	vim_input_request_clear(&vim_cur_input_request);
 
+    typebuf_was_literal = literal;
+    mouse_event_unref(mouse_byte_event);
+    mouse_link_unref(mouse_byte_link);
+    mouse_byte_event = event;
+    mouse_byte_link = link;
     return c;
 }
 
@@ -4153,6 +6258,11 @@ inchar(
     int		retesc = FALSE;	    // return ESC with gotint
     int		script_char;
     int		tb_change_cnt = typebuf.tb_change_cnt;
+    typebuf_owner_T *owner = typebuf_owner;
+    input_origin_T *origins = NULL;
+    int result;
+
+    typebuf_owner_ref(owner);
 
     if (wait_time == -1L || wait_time > 100L)  // flush output before waiting
     {
@@ -4205,7 +6315,10 @@ inchar(
 	    if (got_int)
 		retesc = TRUE;
 	    else
+	    {
+		typebuf_owner_unref(owner);
 		return -1;
+	    }
 	}
 	else
 	{
@@ -4235,6 +6348,7 @@ inchar(
 		if (len == 0 || (len == 1 && dum[0] == Ctrl_C))
 		    break;
 	    }
+	    typebuf_owner_unref(owner);
 	    return retesc;
 	}
 
@@ -4254,8 +6368,11 @@ inchar(
 
     // If the typebuf was changed further down, it is like nothing was added by
     // this call.
-    if (typebuf_changed(tb_change_cnt))
+    if (owner != typebuf_owner || typebuf_changed(tb_change_cnt))
+	{
+	typebuf_owner_unref(owner);
 	return 0;
+	}
 
     // Note the change in the typeahead buffer, this matters for when
     // vgetorpeek() is called recursively, e.g. using getchar(1) in a timer
@@ -4263,7 +6380,23 @@ inchar(
     if (len > 0 && ++typebuf.tb_change_cnt == 0)
 	typebuf.tb_change_cnt = 1;
 
-    return fix_input_buffer(buf, len);
+    if (buf == typebuf.tb_buf + typebuf.tb_off + typebuf.tb_len && len > 0)
+    {
+	input_origin_T *read_origins = script_char < 0
+					       ? ui_input_origins(buf, len) : NULL;
+	origins = owner->tbo_origins + typebuf.tb_off + typebuf.tb_len;
+	if (read_origins != NULL)
+	{
+	    mch_memmove(origins, read_origins, len * sizeof(input_origin_T));
+	    input_origins_ref(origins, len);
+	    ui_input_origins_transferred();
+	}
+	else
+	    input_origin_unknown(origins, len);
+    }
+    result = fix_input_buffer_origins(buf, len, origins);
+    typebuf_owner_unref(owner);
+    return result;
 }
 
 /*
@@ -4326,6 +6459,12 @@ vim_input_abandon_suspended(void)
     int
 fix_input_buffer(char_u *buf, int len)
 {
+    return fix_input_buffer_origins(buf, len, NULL);
+}
+
+    static int
+fix_input_buffer_origins(char_u *buf, int len, input_origin_T *origins)
+{
     int		i;
     char_u	*p = buf;
 
@@ -4352,6 +6491,15 @@ fix_input_buffer(char_u *buf, int len)
 	else if (!gui.in_use && p[0] == CSI)
 	{
 	    mch_memmove(p + 3, p + 1, (size_t)i);
+	    if (origins != NULL)
+	    {
+		int off = (int)(p - buf);
+		mch_memmove(origins + off + 3, origins + off + 1,
+						 i * sizeof(input_origin_T));
+		origins[off + 1] = origins[off + 2] = origins[off];
+		input_origins_ref(origins + off + 1, 2);
+		input_origin_identity(origins + off, 3);
+	    }
 	    *p++ = K_SPECIAL;
 	    *p++ = KS_EXTRA;
 	    *p = (int)KE_CSI;
@@ -4377,6 +6525,15 @@ fix_input_buffer(char_u *buf, int len)
 		    ))
 	{
 	    mch_memmove(p + 3, p + 1, (size_t)i);
+	    if (origins != NULL)
+	    {
+		int off = (int)(p - buf);
+		mch_memmove(origins + off + 3, origins + off + 1,
+						 i * sizeof(input_origin_T));
+		origins[off + 1] = origins[off + 2] = origins[off];
+		input_origins_ref(origins + off + 1, 2);
+		input_origin_identity(origins + off, 3);
+	    }
 	    p[2] = K_THIRD(p[0]);
 	    p[1] = K_SECOND(p[0]);
 	    p[0] = K_SPECIAL;

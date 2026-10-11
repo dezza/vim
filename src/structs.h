@@ -606,8 +606,63 @@ struct nr_trans
 };
 
 
+typedef enum
+{
+    ME_PENDING,
+    ME_ACCEPTED,
+    ME_RETIRED
+} mouse_episode_state_T;
+
+typedef struct mouse_episode_S
+{
+    size_t refs;
+    mouse_episode_state_T state;
+    unsigned long id;
+    size_t live_refs;
+    int winid;
+} mouse_episode_T;
+
+typedef enum
+{
+    MPR_UNKNOWN,
+    MPR_ORPHAN,
+    MPR_EPISODE
+} mouse_provenance_T;
+
+typedef struct mouse_link_S mouse_link_T;
+struct mouse_link_S
+{
+    size_t refs;
+    size_t producers;
+    bool settled;
+    bool alias;
+    mouse_provenance_T kind;
+    mouse_episode_T *episode;
+    mouse_link_T *parent;
+    mouse_link_T *child;
+    mouse_link_T *free_next;
+    bool barrier;
+};
+
+typedef struct mouse_event_S
+{
+    size_t refs;
+    int key;
+    mouse_link_T *origin;
+    mouse_episode_T *press;
+} mouse_event_T;
+
+typedef struct mouse_string_S
+{
+    size_t refs;
+    int len;
+    char_u *bytes;
+    struct input_origin_S *origins;
+} mouse_string_T;
+
 typedef struct buffblock buffblock_T;
 typedef struct buffheader buffheader_T;
+typedef struct input_origin_S input_origin_T;
 
 /*
  * structure used to store one block of the stuff/redo/recording buffers
@@ -616,6 +671,7 @@ struct buffblock
 {
     buffblock_T	*b_next;	// pointer to next buffblock
     size_t	b_strlen;	// length of b_str, excluding the NUL
+    input_origin_T *b_mouse;
     char_u	b_str[1];	// contents (actually longer)
 };
 
@@ -1355,13 +1411,120 @@ typedef struct
     int		tb_change_cnt;	// nr of time tb_buf was changed; never zero
 } typebuf_T;
 
+// Inclusive native byte identities.  Zero denotes unknown ancestry.
+struct input_origin_S
+{
+    long_u first;
+    long_u last;
+    long_u identity;	// storage identity survives even unknown native ancestry
+    bool spent;		// decoder effects must not be replayed from these bytes
+    bool literal;	// canceled image fragments are ordinary characters
+    mouse_link_T *mouse_link;
+    mouse_event_T *mouse_event;
+    bool mouse_producer;
+    bool mouse_native;
+};
+
+typedef enum
+{
+    MP_PENDING,
+    MP_COALESCED,
+    MP_SURVIVOR
+} mouse_packet_disposition_T;
+
+typedef struct
+{
+    int start;
+    int len;
+    input_origin_T origin;
+    mouse_packet_disposition_T disposition;
+} mouse_packet_T;
+
+typedef enum
+{
+    MC_RAW,
+    MC_DECODED_READY,
+    MC_PUBLISHED,
+    MC_DISCARDED
+} mouse_carrier_state_T;
+
+typedef enum
+{
+    MC_UNINTERPRETED,
+    MC_CANCELED_DECODED,
+    MC_DELIVERED
+} mouse_disposition_T;
+
+typedef struct mouse_carrier_S mouse_carrier_T;
+
+// The header stays with its owner when typeahead is saved or restored.
+typedef struct typebuf_owner_S
+{
+    typebuf_T		tbo_typebuf;
+    size_t		tbo_refcount;
+    bool		tbo_closed;
+#ifdef FEAT_EVAL
+    unsigned int	tbo_test_id;
+#endif
+    input_origin_T	*tbo_origins;
+    mouse_carrier_T	*tbo_carriers;
+} typebuf_owner_T;
+
+// The owner holds one reference; the back pointer is borrowed, never retained.
+struct mouse_carrier_S
+{
+    mouse_carrier_T *next;
+    typebuf_owner_T *owner;
+    size_t refs;
+    int offset;
+    int len;
+    char_u *bytes;
+    int coverage;
+    input_origin_T *origins;
+    mouse_packet_T *packets;
+    int packet_count;
+    int consumed;
+    int incomplete;
+    int survivor;
+    bool complete;
+    bool malformed;
+    bool damaged;
+    bool dropped;
+    bool decoding;
+    bool barrier;
+    mouse_carrier_state_T state;
+    mouse_disposition_T disposition;
+    bool result_valid;
+    int result_len;
+    int view_start;
+    int key;
+    int modifiers;
+    int row;
+    int col;
+    int button;
+    int is_click;
+    int is_drag;
+    int is_release;
+    int clicks;
+    long_u result_ids[MAX_KEY_CODE_LEN];
+    char_u result[MAX_KEY_CODE_LEN + 1];
+    mouse_event_T *mouse_event;
+    mouse_episode_T *reserved_episode;
+};
+
 // Struct to hold the saved typeahead for save_typeahead().
 typedef struct
 {
-    typebuf_T		save_typebuf;
+    typebuf_owner_T	*save_typebuf;
     int			typebuf_valid;	    // TRUE when save_typebuf valid
     int			old_char;
     int			old_mod_mask;
+    mouse_event_T	*old_mouse_event;
+    mouse_link_T	*old_mouse_link;
+    mouse_event_T	*input_mouse_event;
+    mouse_link_T	*input_mouse_link;
+    int old_mouse_row;
+    int old_mouse_col;
     buffheader_T	save_readbuf1;
     buffheader_T	save_readbuf2;
 #ifdef USE_INPUT_BUF
@@ -4613,6 +4776,9 @@ typedef struct cmdarg_S
     int		arg;		// extra argument from nv_cmds[]
     int		retval;		// return: CA_* values
     char_u	*searchbuf;	// return: pointer to search pattern or NULL
+    int		resumed;	// TRUE when dispatching a resumed continuation
+    mouse_event_T *mouse_event;
+    mouse_link_T *mouse_context;
 } cmdarg_T;
 
 // values for retval:
@@ -5179,6 +5345,7 @@ typedef struct
     linenr_T	y_size;		// number of lines in y_array
     char_u	y_type;		// MLINE, MCHAR or MBLOCK
     colnr_T	y_width;	// only set if y_type == MBLOCK
+    mouse_string_T *y_mouse;	// recorded origins for the last register line
 #ifdef FEAT_VIMINFO
     time_t	y_time_set;
 #endif

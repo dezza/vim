@@ -1415,80 +1415,95 @@ vim_editor_driver_init(vim_editor_driver_T *driver, int cmdwin, int noexmode)
 }
 
 /*
- * Release a stale suspension: the suspended lower request (plus its
- * held vgetc_busy ownership), every editor continuation slot with
- * their resume arms, and any pending operator state in the driver's
- * command argument (so the fresh turn starts clean, not mid-operator).
- * Typeahead is never touched: callback-created input stays available
- * to fresh processing.  Shared by the fresh-turn entry below and the
- * resume validator: one cleanup path, not two.
+ * Cancel a dead or invalid continuation, exactly once, wherever the
+ * abandonment is first noticed: consume the resume authorization,
+ * abandon the suspended lower request (releasing its held busy count),
+ * discard the continuation records, and drop the pending
+ * operator/register plus finish_op so the fall-through fresh turn
+ * starts with neither.  Callback-created typeahead is deliberately
+ * preserved: it belongs to fresh processing.  Logs EXP ABANDON as the
+ * single cancellation marker.
  */
     static void
-vim_editor_discard_suspended_state(oparg_T *oap)
+vim_editor_cancel_continuation(vim_editor_driver_T *driver)
 {
+    driver->resuming = FALSE;
     vim_input_abandon_suspended();
     vim_normal_discard_continuation();
-    clearop(oap);
-}
-
-/*
- * Resume dispatch by owner (PR08 repair): after the outer wait,
- * validate the bound continuation (if any) with its owner's own
- * validator.  Later owners (Insert, Cmdline) extend the switch in
- * their own commits.  Consumes nothing; FALSE means abandon (shared
- * cleanup) and process current state as fresh work.
- */
-    static int
-vim_editor_resume_validate(void)
-{
-    if (!vim_input_request_is_waiting(&vim_cur_input_request))
-	// Nothing suspended (or already abandoned): fresh turn.
-	return FALSE;
-    if (vim_cur_input_request.owner == VIM_INPUT_OWNER_NORMAL)
-	return vim_normal_resume_validate();
-    // No bound owner (or owner without validator yet): fresh turn.
-    return FALSE;
+    clearop(&driver->oa);
+    finish_op = FALSE;
+    vim_exp_logf("EXP ABANDON");
 }
 
     vim_editor_turn_result_T
 vim_editor_driver_turn(vim_editor_driver_T *driver)
 {
-	/* Abandoned suspension (error unwind, dropped resumption): a fresh
-	 * turn must never inherit a half-held logical request, which would
-	 * refuse all further input.  Resume turns keep their state. */
-	if (!driver->resuming
-		&& (vim_input_request_is_waiting(&vim_cur_input_request)
-		    || vim_normal_continuation_active()))
-	    vim_editor_discard_suspended_state(&driver->oa);
-
-	/* Continuation-resume turn: dispatch to the suspended command
-	 * before fresh-turn policy.  The policy below (timestamp checks,
-	 * wait_return prompts, start-insert stuffing, got_int flushing,
-	 * SafeState/deferred events, NEED_INPUT) is semantically a fresh
-	 * command boundary: running it first would fire Normal-mode
-	 * events while no Normal command is starting, stuff keys into a
-	 * pending session, or return NEED_INPUT with an empty typebuf so
-	 * an already-suspended finite wait never observes its expiry.
-	 * Display sync and deferred servicing resume on subsequent fresh
-	 * turns; terminal_loop cannot run here (it blocks). */
-	if (driver->resuming && vim_normal_continuation_active())
+	/* Resume authorization precedes dispatch: a resume turn
+	 * dispatches only a continuation that is present and validates
+	 * against this driver; every invalidation (missing records,
+	 * foreign driver, dead committed dependencies, dropped lower
+	 * wait) cancels exactly once through the shared helper above and
+	 * falls through to fresh-turn policy below, with no stale
+	 * handler left to run.  Fresh turns likewise cancel any stale
+	 * suspension they inherit (error unwind, dropped resumption) so
+	 * a half-held logical request can never refuse all further
+	 * input. */
+	if (driver->resuming)
 	{
-	    driver->resuming = FALSE;
-	    vim_normal_arm_resume();
-#ifdef FEAT_TERMINAL
-	    skip_term_loop = FALSE;
-#endif
-	    normal_cmd(&driver->oa, TRUE);
-	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    if (vim_normal_resume_validate(&driver->oa))
 	    {
-		driver->wait_deadline =
-				vim_cur_input_request.deadline;
-		(void)vim_normal_take_resume();
-		return VIM_EDITOR_WAIT;
+		/* Continuation-resume turn: dispatch to the suspended
+		 * command before fresh-turn policy.  The policy below
+		 * (timestamp checks, wait_return prompts, start-insert
+		 * stuffing, got_int flushing, SafeState/deferred events,
+		 * NEED_INPUT) is semantically a fresh command boundary:
+		 * running it first would fire Normal-mode events while
+		 * no Normal command is starting, stuff keys into a
+		 * pending session, or return NEED_INPUT with an empty
+		 * typebuf so an already-suspended finite wait never
+		 * observes its expiry.  Display sync and deferred
+		 * servicing resume on subsequent fresh turns;
+		 * terminal_loop cannot run here (it blocks). */
+		driver->resuming = FALSE;
+		vim_normal_arm_resume();
+#ifdef FEAT_TERMINAL
+		skip_term_loop = FALSE;
+#endif
+		normal_cmd(&driver->oa, TRUE);
+		if (vim_input_request_is_waiting(&vim_cur_input_request)
+			&& vim_normal_resume_validate(&driver->oa))
+		{
+		    driver->wait_deadline =
+			    vim_cur_input_request.deadline;
+		    (void)vim_normal_take_resume();
+		    return VIM_EDITOR_WAIT;
+		}
+		else if (vim_normal_continuation_active()
+			|| vim_input_request_is_waiting(&vim_cur_input_request))
+		{
+		    /* Resumed dispatch declined a dead committed
+		     * dependency (or aborted its read): the record
+		     * stands unreleased with no outstanding WAIT.
+		     * Cancel exactly once through the shared helper
+		     * and rejoin the fresh-turn path below (do not
+		     * return here), same as a turn-level validation
+		     * failure, so remaining input runs fresh. */
+		    vim_editor_cancel_continuation(driver);
+		}
+		else
+		{
+		    (void)vim_normal_take_resume();
+		    return VIM_EDITOR_CONTINUE;
+		}
 	    }
-	    (void)vim_normal_take_resume();
-	    return VIM_EDITOR_CONTINUE;
+	    else
+	    {
+		vim_editor_cancel_continuation(driver);
+	    }
 	}
+	else if (vim_input_request_is_waiting(&vim_cur_input_request)
+			|| vim_normal_continuation_active())
+	    vim_editor_cancel_continuation(driver);
 
 	if (stuff_empty())
 	{
@@ -1740,11 +1755,6 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		// If terminal_loop() returns OK we got a key that is handled
 		// in Normal mode.  With FAIL we first need to position the
 		// cursor and the screen needs to be redrawn.
-		if (driver->resuming)
-		{
-		    driver->resuming = FALSE;
-		    vim_normal_arm_resume();
-		}
 		if (terminal_loop(TRUE) == OK)
 		    normal_cmd(&driver->oa, TRUE);
 		if (vim_input_request_is_waiting(&vim_cur_input_request))
@@ -1761,11 +1771,6 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 #ifdef FEAT_TERMINAL
 		skip_term_loop = FALSE;
 #endif
-		if (driver->resuming)
-		{
-		    driver->resuming = FALSE;
-		    vim_normal_arm_resume();
-		}
 		normal_cmd(&driver->oa, TRUE);
 		if (vim_input_request_is_waiting(&vim_cur_input_request))
 		{
@@ -1838,30 +1843,16 @@ main_loop(
 	    vim_exp_outer_wait(driver.wait_deadline);
 	    if (mch_getenv((char_u *)"VIM_EXP_DROP_RESUME") != NULL)
 	    {
-		/* Test-only abandon path: skip resumption so the next
-		 * turn takes the fresh-turn abandon branch instead. */
-		vim_exp_logf("EXP ABANDON");
+		/* Test-only abandon path: skip resumption.  The records
+		 * stay active, so the next turn takes the fresh-turn
+		 * branch and cancels there through the shared helper --
+		 * exactly one EXP ABANDON, with the full cancellation
+		 * (release, discard, clearop, finish_op) done in one
+		 * place. */
 		continue;
 	    }
-	    /* Resume only a still-valid owning session: a callback
-	     * during the wait may have durably changed the suspended
-	     * command's operator state, mode, buffer, window or visual
-	     * state (e.g. synchronous feedkeys('x') commands), leaving
-	     * slot and request active but orphaned.  Each owner
-	     * validates its own continuation against the bound request;
-	     * on mismatch abandon here and process current state (and
-	     * any callback-created typeahead, which cleanup preserves)
-	     * as fresh work instead of resuming stale state. */
-	    if (vim_editor_resume_validate())
-	    {
-		driver.resuming = TRUE;
-		vim_exp_logf("EXP RESUME");
-	    }
-	    else
-	    {
-		vim_editor_discard_suspended_state(&driver.oa);
-		vim_exp_logf("EXP ABANDON");
-	    }
+	    driver.resuming = TRUE;
+	    vim_exp_logf("EXP RESUME");
 	    continue;
 	}
 	// All other work happens in vim_editor_driver_turn().

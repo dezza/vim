@@ -47,19 +47,6 @@ typedef enum
     VIM_INPUT_REQUEST_WAITING
 } vim_input_request_phase_T;
 
-/*
- * Owner binding (PR08 repair): which editor continuation owns a
- * suspended logical request.  Set once when the owning continuation
- * records its suspend; cleared with the request.  Later owners
- * (Insert, Cmdline) extend this enum in their own commits; the
- * validator for each owner interprets its own slot state.
- */
-typedef enum
-{
-    VIM_INPUT_OWNER_NONE,
-    VIM_INPUT_OWNER_NORMAL
-} vim_input_owner_T;
-
 typedef struct
 {
     vim_input_request_phase_T	phase;
@@ -68,7 +55,6 @@ typedef struct
     int				mapdepth;
     int				mode_deleted;
     int				shape_changed;
-    vim_input_owner_T		owner;
 } vim_input_request_T;
 
 extern vim_input_request_T vim_cur_input_request;

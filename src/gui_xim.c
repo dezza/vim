@@ -117,6 +117,7 @@ call_imstatusfunc(void)
 {
     int is_active;
     int save_KeyTyped = KeyTyped;
+    vimvars_save_T vvsave;
 
     // FIXME: Don't execute user function in unsafe situation.
     if (exiting || is_autocmd_blocked())
@@ -124,7 +125,11 @@ call_imstatusfunc(void)
     // FIXME: :py print 'xxx' is shown duplicate result.
     // Use silent to avoid it.
     ++msg_silent;
+    // A status query during key acquisition can run nested Normal commands.
+    // Preserve the caller's count context for subsequent expression mappings.
+    save_vimvars(&vvsave);
     is_active = call_callback_retnr(&imsf_cb, 0, NULL);
+    restore_vimvars(&vvsave);
     --msg_silent;
 
     KeyTyped = save_KeyTyped;

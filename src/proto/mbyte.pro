@@ -85,6 +85,7 @@ int convert_setup(vimconv_T *vcp, char_u *from, char_u *to);
 int convert_setup_ext(vimconv_T *vcp, char_u *from, int from_unicode_is_utf8, char_u *to, int to_unicode_is_utf8);
 int convert_input(char_u *ptr, int len, int maxlen);
 int convert_input_safe(char_u *ptr, int len, int maxlen, char_u **restp, int *restlenp);
+int convert_input_safe_origins(char_u *ptr, int len, int maxlen, char_u **restp, int *restlenp, input_origin_T *origins, input_origin_T *rest_origins, input_origin_T *converted);
 char_u *string_convert(vimconv_T *vcp, char_u *ptr, int *lenp);
 char_u *string_convert_ext(vimconv_T *vcp, char_u *ptr, int *lenp, int *unconvlenp);
 int get_cellwidth(int c);

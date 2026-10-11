@@ -1804,6 +1804,9 @@ decodeModifyOtherKeys(int c)
 		&& (argidx == 1 || kitty_no_mods))
 	{
 	    // Match, consume the code.
+	    typebuf_native_delete(idx + 1, 0);
+	    input_origins_unref(typebuf_owner->tbo_origins + typebuf.tb_off,
+								idx + 1, true);
 	    typebuf.tb_off += idx + 1;
 	    typebuf.tb_len -= idx + 1;
 #if defined(FEAT_CLIENTSERVER) || defined(FEAT_EVAL)

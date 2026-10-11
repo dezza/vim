@@ -61,6 +61,7 @@ static void	nv_down(cmdarg_T *cap);
 static void	nv_end(cmdarg_T *cap);
 static void	nv_dollar(cmdarg_T *cap);
 static void	nv_search(cmdarg_T *cap);
+static int	normal_add_to_showcmd(int c, oparg_T *oap);
 static void	nv_next(cmdarg_T *cap);
 static int	normal_search(cmdarg_T *cap, int dir, char_u *pat, size_t patlen, int opt, int *wrapped);
 static void	nv_csearch(cmdarg_T *cap);
@@ -375,12 +376,8 @@ typedef struct
     normal_morechars_phase_T	phase;
     int				repl;
     int				lit;
-    int				langmap_active;
     int				cp_extra;	// EXTRA only: wait reads
 						// cap->extra_char, not nchar
-#ifdef HAVE_INPUT_METHOD
-    int				save_smd;
-#endif
 } normal_morechars_cont_T;
 
 /*
@@ -431,24 +428,47 @@ morechars_unwind_midsection(
 typedef struct
 {
     int			active;
+    // TRUE from an accepted resume until the resumed command
+    // completes, re-suspends, or is discarded: the record is live
+    // dispatch state of a normal_cmd() still on the stack, not
+    // suspended work.  A nested driver (e.g. a cedit cmdwin
+    // running its own main_loop during that handler) must not
+    // treat it as stale suspension and cancel it, while the
+    // executing command keeps the recorded commitment.  Keeping
+    // this separate from "active" is what keeps suspension
+    // identity distinct from live dispatch bookkeeping.
+    int			executing;
     cmdarg_T		cap;
     int			idx;
     int			need_flushbuf;
     int			old_col;
     int			save_did_cursorhold;
-    // Owner-session snapshot (PR08 repair): globals the suspended
-    // command depends on, taken once with the record below and
-    // retained across re-yields.  The command runs in the current
-    // buffer/window/mode; anything left changed there invalidates it.
-    // Buffer pointer compared, never dereferenced.  Cursor position
-    // deliberately excluded: harmless cursor moves must not invalidate.
-    int			snap_finish_op;
-    long		snap_opcount;
-    int			snap_state;
-    buf_T		*snap_buf;
-    int			snap_fnum;
-    int			snap_win_id;
-    int			snap_visual;
+    // Existence-and-identity of the pending operator, recorded with the
+    // command state: the operator must complete in a buffer that still
+    // exists and is still the same buffer it started in.  Captured with
+    // set_bufref(), validated with bufref_valid() (never dereferencing
+    // freed memory), cleared to br_buf == NULL while no operator is
+    // pending.
+    bufref_T		op_bufref;
+    // Lifetime-safe identity of the buffer holding the Visual
+    // selection the command committed to, captured when the record is
+    // created while Visual is active, cleared to br_buf == NULL
+    // otherwise.  Geometry stays live and is never compared: the only
+    // question a selection-consuming branch asks is whether this
+    // dependency survives (see committed_visual_ok()).
+    bufref_T		vis_bufref;
+    // A bracket read can complete as a drag from an accepted press.  Retain
+    // eligibility before WAIT; end_visual_mode() can retire the live press.
+    int			mouse_click;
+    mouse_episode_T	*mouse_owner;
+    // Prelude bookkeeping the resumed suffix observes: the static mapping
+    // length and the exposed count variables, saved at suspend and
+    // restored on accepted resume so callback work during the wait cannot
+    // leak into them.
+    int			saved_old_mapped_len;
+#ifdef FEAT_EVAL
+    vimvars_save_T	saved_vv;
+#endif
 } normal_input_cont_T;
 
 static normal_morechars_cont_T morechars_cont =
@@ -456,6 +476,26 @@ static normal_morechars_cont_T morechars_cont =
 static int morechars_resume_armed = FALSE;
 static normal_input_cont_T normal_input_cont = {FALSE};
 static int normal_resume_armed = FALSE;
+// Set when a resumed dispatch declines a dead committed dependency
+// found only once the full prefix was known; consumed by the driver
+// turn, which cancels through the shared helper.
+static int normal_dispatch_declined = FALSE;
+
+    static void
+normal_mouse_hold(cmdarg_T *cap)
+{
+    mouse_event_ref(cap->mouse_event);
+    mouse_link_ref(cap->mouse_context);
+}
+
+    static void
+normal_mouse_release(cmdarg_T *cap)
+{
+    mouse_event_unref(cap->mouse_event);
+    mouse_link_unref(cap->mouse_context);
+    cap->mouse_event = NULL;
+    cap->mouse_context = NULL;
+}
 
     static int
 take_morechars_resume(void)
@@ -494,7 +534,11 @@ vim_normal_take_resume(void)
     void
 vim_normal_discard_continuation(void)
 {
+    normal_mouse_release(&normal_input_cont.cap);
+    mouse_episode_unref(normal_input_cont.mouse_owner);
+    normal_input_cont.mouse_owner = NULL;
     normal_input_cont.active = FALSE;
+    normal_input_cont.executing = FALSE;
     morechars_cont.phase = NORMAL_MORECHARS_NONE;
     (void)take_morechars_resume();
     (void)vim_normal_take_resume();
@@ -503,39 +547,108 @@ vim_normal_discard_continuation(void)
     int
 vim_normal_continuation_active(void)
 {
-    return normal_input_cont.active
-		|| morechars_cont.phase != NORMAL_MORECHARS_NONE;
+    // A record that an outer normal_cmd() is currently executing
+    // is not suspended work: it must not be advertised as stale
+    // suspension to a nested driver's cleanup (see "executing").
+    return !normal_input_cont.executing
+	    && (normal_input_cont.active
+		|| morechars_cont.phase != NORMAL_MORECHARS_NONE);
 }
 
 /*
- * Resume validity (PR08 repair): a suspended Normal command may resume
- * only while the session that suspended it still owns the command
- * state.  The lower request must still be bound to this owner, the
- * slot still active, and every snapshotted global equal: a callback
- * that durably changed operator state, mode, buffer, window or visual
- * invalidates the session, while harmless work (or changes correctly
- * restored) keeps it valid.  Cursor position is deliberately not
- * compared.  Consumes nothing; the caller abandons (shared cleanup)
- * or dispatches on the answer.
+ * Whether the committed Visual dependency still survives, for a resumed
+ * operation that is about to consume it: Visual is active, the
+ * committed buffer still exists, and it is current.  A NULL capture
+ * (nothing Visual at record creation) commits to nothing and always
+ * passes, so a fresh-equivalent operation proceeds against live state.
+ * Geometry is live and never consulted.  Called only from real
+ * selection-consuming semantic branches (never from the turn, from
+ * dispatch prologues, or from fresh commands), so no parallel command
+ * table can drift from handler truth again.
+ */
+    static int
+committed_visual_ok(void)
+{
+    if (normal_input_cont.vis_bufref.br_buf == NULL)
+	return TRUE;
+    return VIsual_active
+	&& bufref_valid(&normal_input_cont.vis_bufref)
+	&& normal_input_cont.vis_bufref.br_buf == curbuf;
+}
+
+/*
+ * Decline helper for resumed commands at real selection-consuming
+ * branches: when this dispatch resumes a continuation that committed
+ * to Visual (non-NULL capture) and that dependency no longer survives,
+ * arm the turn-level decline and return FALSE so the caller returns
+ * before any effect.  Fresh and nested commands (cap->resumed FALSE)
+ * and commitment-free resumes always pass.  Call only where the
+ * branch is about to consume the Visual selection.
  */
     int
-vim_normal_resume_validate(void)
+visual_commit_check(cmdarg_T *cap)
 {
-    if (!vim_input_request_is_waiting(&vim_cur_input_request)
-	    || vim_cur_input_request.owner != VIM_INPUT_OWNER_NORMAL
-	    || !normal_input_cont.active)
-	// Nothing owned here (or already abandoned): fresh turn.
+    if (cap->resumed && !committed_visual_ok())
+    {
+	mouse_episode_retire(normal_input_cont.mouse_owner);
+	if (cap->mouse_event != NULL && cap->mouse_event->press != NULL
+		&& cap->mouse_event->press->state == ME_PENDING)
+	    mouse_episode_retire(cap->mouse_event->press);
+	normal_dispatch_declined = TRUE;
 	return FALSE;
-    if (curbuf == NULL || curwin == NULL
-	    || finish_op != normal_input_cont.snap_finish_op
-	    || opcount != normal_input_cont.snap_opcount
-	    || State != normal_input_cont.snap_state
-	    || VIsual_active != normal_input_cont.snap_visual
-	    || curbuf != normal_input_cont.snap_buf
-	    || curbuf->b_fnum != normal_input_cont.snap_fnum
-	    || curwin->w_id != normal_input_cont.snap_win_id)
-	return FALSE;
+    }
     return TRUE;
+}
+
+/*
+ * Check the pending operator's retained buffer both before resumption and
+ * after its logical input character has been assembled.  Non-yielding reads
+ * of continuation bytes can still run callbacks and change the buffer.
+ */
+    static int
+normal_operator_buffer_valid(oparg_T *oap)
+{
+    if (oap->op_type == OP_NOP)
+	return normal_input_cont.op_bufref.br_buf == NULL;
+    return bufref_valid(&normal_input_cont.op_bufref)
+	&& normal_input_cont.op_bufref.br_buf == curbuf;
+}
+
+/*
+ * Resume authorization for a suspended Normal continuation, checked by the
+ * driver turn before dispatching.  Validates only the lower-wait binding
+ * and the dependencies the suspended command committed to; ambient
+ * session state (mode, counts, buffer/window identity, cursor) is owned
+ * by the resumed command, not compared.  Returns FALSE for exactly the
+ * cases where dispatching the recorded read would be incoherent; the
+ * caller then cancels instead.
+ */
+    int
+vim_normal_resume_validate(oparg_T *oap)
+{
+    // Expected lower WAIT: the recorded read must still hold the request.
+    if (!vim_input_request_is_waiting(&vim_cur_input_request))
+	return FALSE;
+    // Compatible continuation: the input-level record must be present
+    // and coupled with its helper read record.
+    if (!normal_input_cont.active)
+	return FALSE;
+    if (morechars_cont.phase == NORMAL_MORECHARS_NONE)
+	return FALSE;
+    // The recorded command must belong to this driver's persistent
+    // argument block (rejects resuming a foreign driver's session).
+    if (normal_input_cont.cap.oap != oap)
+	return FALSE;
+    // A pending operator owns a buffer: it must complete in a buffer
+    // that still exists and is the same buffer it started in.
+    // bufref_valid() is used instead of comparing raw pointers: a freed
+    // buffer whose address was reused by another buffer must not
+    // validate, and no member of a possibly-freed buffer is read before
+    // the check.  Window switches on the same buffer stay valid; a
+    // buffer switch or :bnext invalidates.  With no pending operator the
+    // record must have captured none, and vice versa: an operator that
+    // vanished (or appeared) while WAITed is a dead command.
+    return normal_operator_buffer_valid(oap);
 }
 
 /*
@@ -571,9 +684,15 @@ normal_cmd_get_more_chars(
 	 * must restore (not refuse) the suspended logical request. */
 	repl = morechars_cont.repl;
 	lit = morechars_cont.lit;
-	langmap_active = morechars_cont.langmap_active;
+	/* Reset the applied setup flags first, then rebuild them from the
+	 * current options in the setup below: repl/lit name which read to
+	 * perform (parser state, persisted), but whether langmap/IM setup
+	 * applies depends on the live buffer options, which a callback may
+	 * have changed while WAITed.  Restoring a stale TRUE would apply
+	 * (and later un-apply) setup that was never requested. */
+	langmap_active = FALSE;
 #ifdef HAVE_INPUT_METHOD
-	save_smd = morechars_cont.save_smd;
+	save_smd = p_smd;
 #endif
 	vim_input_arm_resume();
 	if (morechars_cont.phase == NORMAL_MORECHARS_EXTRA)
@@ -601,9 +720,19 @@ normal_cmd_get_more_chars(
 	 * "gr", "g'" and "g`".
 	 */
 resume_nchar:
-	(void)vim_input_take_yield_arm();
-	vim_input_arm_yield();
-	cap->nchar = plain_vgetc();
+	    /* Do not arm a nested read while another Normal continuation
+	     * owns the global record: a nested suspend would create an
+	     * ownerless request, a nested resume would fail foreign-oap
+	     * validation and the cancellation could discard the live
+	     * outer record.  Fall back to legacy blocking as documented
+	     * at the suspend block below; the outer resume re-arms this
+	     * arm via resumed_here. */
+	    if (!normal_input_cont.active || resumed_here)
+	    {
+		(void)vim_input_take_yield_arm();
+		vim_input_arm_yield();
+	    }
+	    cap->nchar = plain_vgetc();
 	{
 	    int yielded_here = !vim_input_take_yield_arm();
 
@@ -623,7 +752,22 @@ resume_nchar:
 	    }
 	}
 	LANGMAP_ADJUST(cap->nchar, TRUE);
-	*need_flushbuf |= add_to_showcmd(cap->nchar);
+	mouse_event_ref(mouse_input_event);
+	mouse_event_unref(cap->mouse_event);
+	cap->mouse_event = mouse_input_event;
+	*need_flushbuf |= normal_add_to_showcmd(cap->nchar,
+					resumed_here ? cap->oap : NULL);
+	// showcmd's input peek can run GUI callbacks.  Authorize the completed
+	// NCHAR only after that work, before selecting an EXTRA read.
+	if (resumed_here)
+	{
+	    if (!normal_operator_buffer_valid(cap->oap))
+		goto morechars_declined;
+	    finish_op = cap->oap->op_type != OP_NOP;
+#ifdef FEAT_EVAL
+	    restore_vimvars(&normal_input_cont.saved_vv);
+#endif
+	}
 	if (cap->nchar == 'r' || cap->nchar == '\'' || cap->nchar == '`'
 		|| cap->nchar == Ctrl_BSL)
 	{
@@ -689,8 +833,12 @@ resume_extra_setup:
 	    out_str_t_TE();
 	}
 
-	(void)vim_input_take_yield_arm();
-	vim_input_arm_yield();
+	/* Same nested-suspension guard as the NCHAR arm above. */
+	if (!normal_input_cont.active || resumed_here)
+	{
+	    (void)vim_input_take_yield_arm();
+	    vim_input_arm_yield();
+	}
 	*cp = plain_vgetc();
 	{
 	    int yielded_here = !vim_input_take_yield_arm();
@@ -714,15 +862,15 @@ resume_extra_setup:
 		    morechars_cont.phase = NORMAL_MORECHARS_EXTRA;
 		    morechars_cont.repl = repl;
 		    morechars_cont.lit = lit;
-		    morechars_cont.langmap_active = langmap_active;
 		    morechars_cont.cp_extra = (cp == &cap->extra_char);
-#ifdef HAVE_INPUT_METHOD
-		    morechars_cont.save_smd = save_smd;
-#endif
 		}
 		return idx;
 	    }
 	}
+
+	mouse_event_ref(mouse_input_event);
+	mouse_event_unref(cap->mouse_event);
+	cap->mouse_event = mouse_input_event;
 
 	if ((State & MODE_INSERT) && !p_ek)
 	{
@@ -750,7 +898,8 @@ resume_extra_setup:
 	p_smd = save_smd;
 #endif
 	State = MODE_NORMAL_BUSY;
-	*need_flushbuf |= add_to_showcmd(*cp);
+	*need_flushbuf |= normal_add_to_showcmd(*cp,
+					resumed_here ? cap->oap : NULL);
 
 	if (!lit)
 	{
@@ -767,7 +916,8 @@ resume_extra_setup:
 		    *cp = c;
 		    // Guessing how to update showcmd here...
 		    del_from_showcmd(3);
-		    *need_flushbuf |= add_to_showcmd(*cp);
+		    *need_flushbuf |= normal_add_to_showcmd(*cp,
+					resumed_here ? cap->oap : NULL);
 		}
 	    }
 #endif
@@ -851,10 +1001,15 @@ resume_extra_setup:
 	    --no_u_sync;
 	}
     }
+morechars_end:
     --no_mapping;
     --allow_keys;
 
     return idx;
+
+morechars_declined:
+    normal_dispatch_declined = TRUE;
+    goto morechars_end;
 }
 
 /*
@@ -979,12 +1134,37 @@ normal_cmd(
 	 * yield.  Restore the snapshot and jump to dispatch; the oap
 	 * pointer still designates persistent driver storage. */
 	ca = normal_input_cont.cap;
+	normal_mouse_hold(&ca);
 	idx = normal_input_cont.idx;
 	need_flushbuf = normal_input_cont.need_flushbuf;
 	old_col = normal_input_cont.old_col;
 	save_did_cursorhold = normal_input_cont.save_did_cursorhold;
+	/* Accepted resume: rebuild the command prelude the fresh entry
+	 * establishes below (skipped by the jump to dispatch).  finish_op
+	 * re-derives from the live operator state, exactly as fresh entry
+	 * does; the command runs Normal-busy.  The exposed counts and the
+	 * static mapping length are actively restored from the record: a
+	 * callback during the wait may have exposed its own counts (a
+	 * nested normal_cmd) or overwritten old_mapped_len, and the
+	 * resumed suffix mappings/input must observe the suspended
+	 * command's values, not the callback's.  The remaining entry
+	 * state (restart_edit, stop_insert_mode, got_int, queued input)
+	 * is live and stays as it is. */
+	finish_op = (oap->op_type != OP_NOP);
+	State = MODE_NORMAL_BUSY;
+#ifdef FEAT_EVAL
+	restore_vimvars(&normal_input_cont.saved_vv);
+#endif
+	old_mapped_len = normal_input_cont.saved_old_mapped_len;
+	mapped_len = old_mapped_len;
 	morechars_resume_armed = TRUE;
 	did_resume_input = TRUE;
+	ca.resumed = TRUE;
+	/* From here the record is live dispatch state of the executing
+	 * command, not suspended work: nested drivers must leave it
+	 * alone until the command completes, re-suspends, or the
+	 * dispatch declines. */
+	normal_input_cont.executing = TRUE;
 	goto resume_dispatch;
     }
 
@@ -1105,6 +1285,9 @@ normal_cmd(
     // Get the command count
     c = normal_cmd_get_count(&ca, c, toplevel, set_prevcount, &ctrl_w,
 							&need_flushbuf);
+    ca.mouse_event = is_mouse_key(c) ? mouse_input_event : NULL;
+    ca.mouse_context = mouse_input_link;
+    normal_mouse_hold(&ca);
 
     // Find the command character in the table of commands.
     // For CTRL-W we already got nchar when looking for a count.
@@ -1185,50 +1368,70 @@ normal_cmd(
 
     // Get additional characters if we need them.
 resume_dispatch:
-    if (normal_cmd_needs_more_chars(&ca, nv_cmds[idx].cmd_flags))
+    /* A resuming invocation owns its already-selected NCHAR/EXTRA
+     * phase from the record: resume that committed read regardless of
+     * callback changes to ambient context (in particular Visual loss
+     * must not make a committed suffix read look ineligible, nor
+     * reinterpret it as a fresh command).  It may legitimately WAIT
+     * again if the phase needs more input.  Fresh commands use legacy
+     * eligibility. */
+    if (did_resume_input
+	    || normal_cmd_needs_more_chars(&ca, nv_cmds[idx].cmd_flags))
 	idx = normal_cmd_get_more_chars(idx, &ca, &need_flushbuf);
+    if (did_resume_input && (normal_dispatch_declined
+				    || !normal_operator_buffer_valid(oap)))
+	goto normal_declined;
     if (vim_input_request_is_waiting(&vim_cur_input_request))
     {
 	/* Suspend: get_more_chars() persisted its own wait state above.
-	 * Snapshot the command state for resume; globals stay held.
-	 * Saved only into a free slot; a nested suspend during an
-	 * outstanding one keeps the legacy blocking path elsewhere
-	 * (documented experiment scope).  The owner binding and the
-	 * session snapshot are first-suspend only: a validated resume
-	 * runs the same session, so they stay accurate across re-yields.
-	 * Buffer pointer compared, never dereferenced. */
-	if (!normal_input_cont.active)
+	 * Bind this lower WAIT to the continuation and persist the
+	 * progressed command phase/prefix state.  Every suspend of the
+	 * resuming invocation updates the record (a second wait within
+	 * one logical command, e.g. 'g' then 'r', must persist the
+	 * progressed read, not the first one).  A nested normal_cmd()
+	 * suspending while an outer record stands (its own
+	 * did_resume_input is FALSE) must not clobber the outer
+	 * command's record, so it keeps the legacy path. */
+	if (!normal_input_cont.active || did_resume_input)
 	{
+	    // Whether this record is created fresh or updates an
+	    // outstanding one, decided before active is set below.
+	    int fresh_record = !normal_input_cont.active;
+
 	    normal_input_cont.active = TRUE;
+	    normal_input_cont.executing = FALSE;
+	    normal_mouse_release(&normal_input_cont.cap);
 	    normal_input_cont.cap = ca;
+	    normal_mouse_hold(&normal_input_cont.cap);
 	    normal_input_cont.idx = idx;
 	    normal_input_cont.need_flushbuf = need_flushbuf;
 	    normal_input_cont.old_col = old_col;
 	    normal_input_cont.save_did_cursorhold = save_did_cursorhold;
-	    normal_input_cont.snap_finish_op = finish_op;
-	    normal_input_cont.snap_opcount = opcount;
-	    normal_input_cont.snap_state = State;
-	    normal_input_cont.snap_buf = curbuf;
-	    normal_input_cont.snap_fnum = curbuf == NULL
-						? -1 : curbuf->b_fnum;
-	    normal_input_cont.snap_win_id = curwin == NULL
-						? -1 : curwin->w_id;
-	    normal_input_cont.snap_visual = VIsual_active;
-	    vim_cur_input_request.owner = VIM_INPUT_OWNER_NORMAL;
+	    if (fresh_record)
+	    {
+		// These belong to the command whose prefix was consumed.
+		// Input progress must not replace them with callback state.
+		set_bufref(&normal_input_cont.op_bufref,
+			   oap->op_type == OP_NOP ? NULL : curbuf);
+		normal_input_cont.mouse_click =
+		    (ca.cmdchar == '[' || ca.cmdchar == ']') && mouse_has_click();
+		normal_input_cont.mouse_owner = mouse_link_episode(ca.mouse_context);
+		mouse_episode_ref(normal_input_cont.mouse_owner);
+		normal_input_cont.saved_old_mapped_len = old_mapped_len;
+#ifdef FEAT_EVAL
+		save_vimvars(&normal_input_cont.saved_vv);
+#endif
+		// Commit the Visual buffer identity while it is live;
+		// never re-sampled afterwards.  Geometry is deliberately
+		// not captured: it stays live and mutable.
+		if (VIsual_active)
+		    set_bufref(&normal_input_cont.vis_bufref, curbuf);
+		else
+		    set_bufref(&normal_input_cont.vis_bufref, NULL);
+	    }
 	}
+	normal_mouse_release(&ca);
 	return;
-    }
-    if (did_resume_input)
-    {
-	/* Resumed command ran to completion without re-suspending:
-	 * release both continuation slots so the next suspend saves
-	 * fresh state.  Fresh completions never clear: a nested
-	 * normal_cmd() completing during an outstanding outer suspend
-	 * must not release the outer slots. */
-	vim_exp_logf("EXP EXEC cmd=%d nchar=%d extra=%d",
-		ca.cmdchar, ca.nchar, ca.extra_char);
-	normal_input_cont.active = FALSE;
-	morechars_cont.phase = NORMAL_MORECHARS_NONE;
     }
 
     // Flush the showcmd characters onto the screen so we can see them while
@@ -1236,7 +1439,22 @@ resume_dispatch:
     // actually displayed, otherwise this will slow down a lot when executing
     // mappings.
     if (need_flushbuf)
+    {
 	out_flush();
+	if (did_resume_input && !normal_operator_buffer_valid(oap))
+	    goto normal_declined;
+    }
+
+    // Logical-key assembly and the GUI write delay can both run callbacks.
+    // Rebuild the owned context after the last such
+    // pre-dispatch work, retaining live restart/interrupt/input requests.
+    if (did_resume_input)
+    {
+	finish_op = oap->op_type != OP_NOP;
+#ifdef FEAT_EVAL
+	restore_vimvars(&normal_input_cont.saved_vv);
+#endif
+    }
 
     if (ca.cmdchar != K_IGNORE)
     {
@@ -1251,6 +1469,18 @@ resume_dispatch:
     if (ca.nchar == ESC || ca.extra_char == ESC)
     {
 	clearop(oap);
+	if (did_resume_input)
+	{
+	    /* Accepted resume received ESC as its committed NCHAR/EXTRA
+	     * suffix: this invocation is aborted, not dispatched, so
+	     * release the live continuation slots and the recorded
+	     * phase exactly once.  The ESC consumed here is no longer
+	     * a lower WAIT; no EXEC is logged.  A later fresh suspend
+	     * saves fresh state. */
+	    normal_input_cont.active = FALSE;
+	    normal_input_cont.executing = FALSE;
+	    morechars_cont.phase = NORMAL_MORECHARS_NONE;
+	}
 	if (restart_edit == 0 && goto_im())
 	    restart_edit = 'a';
 	goto normal_end;
@@ -1286,6 +1516,27 @@ resume_dispatch:
     // Call the command function found in the commands table.
     ca.arg = nv_cmds[idx].cmd_arg;
     (nv_cmds[idx].cmd_func)(&ca);
+    if (did_resume_input)
+    {
+	if (normal_dispatch_declined)
+	{
+	    /* A semantic branch declined the committed Visual
+	     * dependency: return before any completion marker or
+	     * epilogue effect.  The slots stay occupied so the driver
+	     * turn notices the unreleased record and cancels exactly
+	     * once through the shared helper. */
+normal_declined:
+	    normal_dispatch_declined = FALSE;
+	    // A provisional lower WAIT may still be held.  It has no resumable
+	    // helper after decline; the driver owns its cancellation/release.
+	    morechars_cont.phase = NORMAL_MORECHARS_NONE;
+	    /* Back to being plain unread suspension so the driver
+	     * turn can see and cancel the unreleased record. */
+	    normal_input_cont.executing = FALSE;
+	    normal_mouse_release(&ca);
+	    return;
+	}
+    }
 
     // If we didn't start or finish an operator, reset oap->regname, unless we
     // need it later.
@@ -1301,13 +1552,30 @@ resume_dispatch:
 
     // Get the length of mapped chars again after typing a count, second
     // character or "z333<cr>".
+    if (did_resume_input)
+	old_mapped_len = mapped_len;
     if (old_mapped_len > 0)
 	old_mapped_len = typebuf_maplen();
+    mapped_len = old_mapped_len;
 
     // If an operation is pending, handle it.  But not for K_IGNORE or
     // K_MOUSEMOVE.
     if (ca.cmdchar != K_IGNORE && ca.cmdchar != K_MOUSEMOVE)
     {
+	if (did_resume_input && oap->op_type != OP_NOP)
+	{
+	    // A handler can call back before the retained operator start is
+	    // used.  A new operator begun by this command is not finish_op;
+	    // only the operator already pending at suspension is finishing.
+	    if (normal_input_cont.op_bufref.br_buf != NULL)
+	    {
+		if (!normal_operator_buffer_valid(oap))
+		    goto normal_declined;
+		finish_op = TRUE;
+	    }
+	    if (!visual_commit_check(&ca))
+		goto normal_declined;
+	}
 #ifdef FEAT_EVAL
 	did_visual_op = VIsual_active && oap->op_type != OP_NOP
 			// For OP_COLON, do_pending_operator() stuffs ':' into
@@ -1315,6 +1583,20 @@ resume_dispatch:
 			&& oap->op_type != OP_COLON;
 #endif
 	do_pending_operator(&ca, old_col, FALSE);
+    }
+
+    if (did_resume_input)
+    {
+	// The executing record also protects synchronous callbacks inside
+	// do_pending_operator().  Release it only after semantic consumption.
+	vim_exp_logf("EXP EXEC cmd=%d nchar=%d extra=%d",
+		ca.cmdchar, ca.nchar, ca.extra_char);
+	normal_input_cont.active = FALSE;
+	normal_input_cont.executing = FALSE;
+	normal_mouse_release(&normal_input_cont.cap);
+	mouse_episode_unref(normal_input_cont.mouse_owner);
+	normal_input_cont.mouse_owner = NULL;
+	morechars_cont.phase = NORMAL_MORECHARS_NONE;
     }
 
     // Wait for a moment when a message is displayed that will be overwritten
@@ -1385,8 +1667,13 @@ normal_end:
     // May restart edit(), if we got here with CTRL-O in Insert mode (but not
     // if still inside a mapping that started in Visual mode).
     // May switch from Visual to Select mode after CTRL-O command.
+    // Operator/autocmd/message callbacks may have run nested Normal commands.
+    // Keep this command's mapping marker for its tail and the next turn.
+    if (did_resume_input)
+	old_mapped_len = mapped_len;
     if (       oap->op_type == OP_NOP
-	    && ((restart_edit != 0 && !VIsual_active && old_mapped_len == 0)
+	    && ((restart_edit != 0 && !VIsual_active
+		    && (did_resume_input ? mapped_len : old_mapped_len) == 0)
 		|| restart_VIsual_select == 1)
 	    && !(ca.retval & CA_COMMAND_BUSY)
 	    && stuff_empty()
@@ -1400,7 +1687,8 @@ normal_end:
 	    restart_VIsual_select = 0;
 	    VIsual_select_reg = 0;
 	}
-	if (restart_edit != 0 && !VIsual_active && old_mapped_len == 0)
+	if (restart_edit != 0 && !VIsual_active
+		&& (did_resume_input ? mapped_len : old_mapped_len) == 0)
 	    (void)edit(restart_edit, FALSE, 1L);
     }
 
@@ -1409,6 +1697,7 @@ normal_end:
 
     // Save count before an operator for next time.
     opcount = ca.opcount;
+    normal_mouse_release(&ca);
 }
 
 #ifdef FEAT_EVAL
@@ -1475,8 +1764,9 @@ call_yank_do_autocmd(int regname)
 end_visual_mode(void)
 {
     VIsual_select_exclu_adj = FALSE;
-    end_visual_mode_keep_button();
+    // Retire the old interaction before callbacks can accept a new press.
     reset_held_button();
+    end_visual_mode_keep_button();
 }
 
     void
@@ -2054,6 +2344,12 @@ clear_showcmd(void)
     int
 add_to_showcmd(int c)
 {
+    return normal_add_to_showcmd(c, NULL);
+}
+
+    static int
+normal_add_to_showcmd(int c, oparg_T *oap)
+{
     char_u	*p;
     int		old_len;
     int		extra_len;
@@ -2076,6 +2372,8 @@ add_to_showcmd(int c)
 	0
     };
 
+    if (oap != NULL && !normal_operator_buffer_valid(oap))
+	return FALSE;
     if (!p_sc || msg_silent != 0)
 	return FALSE;
 
@@ -2113,6 +2411,10 @@ add_to_showcmd(int c)
     if (char_avail())
 	return FALSE;
 
+    // The GUI peek above can run callbacks.  A resumed operator must not
+    // draw against a buffer that stopped owning its pending start.
+    if (oap != NULL && !normal_operator_buffer_valid(oap))
+	return FALSE;
     display_showcmd();
 
     return TRUE;
@@ -2397,6 +2699,11 @@ nv_help(cmdarg_T *cap)
     static void
 nv_addsub(cmdarg_T *cap)
 {
+    // A resumed add/subtract committed to the Visual region it was
+    // suspended with.
+    if (!visual_commit_check(cap))
+	return;
+
 #ifdef FEAT_JOB_CHANNEL
     if (bt_prompt(curbuf) && !prompt_curpos_editable())
 	clearopbeep(cap->oap);
@@ -2923,11 +3230,19 @@ nv_zg_zw(cmdarg_T *cap, int nchar)
     int		len;
     int		undo = FALSE;
 
+    if (!visual_commit_check(cap))
+	return FAIL;
     if (nchar == 'u')
     {
 	++no_mapping;
 	++allow_keys;   // no mapping for nchar, but allow key codes
 	nchar = plain_vgetc();
+	if (!visual_commit_check(cap))
+	{
+	    --no_mapping;
+	    --allow_keys;
+	    return FAIL;
+	}
 	LANGMAP_ADJUST(nchar, TRUE);
 	--no_mapping;
 	--allow_keys;
@@ -3153,7 +3468,11 @@ nv_zet(cmdarg_T *cap)
 		// "zF": create fold command
 		// "zf": create fold operator
     case 'F':
-    case 'f':   if (foldManualAllowed(TRUE))
+    case 'f':   // A resumed fold-create committed to the Visual
+		// selection it was suspended with.
+		if (!visual_commit_check(cap))
+		    break;
+		if (foldManualAllowed(TRUE))
 		{
 		    cap->nchar = 'f';
 		    nv_operator(cap);
@@ -3173,7 +3492,12 @@ nv_zet(cmdarg_T *cap)
 		// "zd": delete fold at cursor
 		// "zD": delete fold at cursor recursively
     case 'd':
-    case 'D':	if (foldManualAllowed(FALSE))
+    case 'D':	// A resumed fold-delete committed to the Visual area it
+		// was suspended with; the cursor fallback below would be
+		// a different operation.
+		if (!visual_commit_check(cap))
+		    break;
+		if (foldManualAllowed(FALSE))
 		{
 		    if (VIsual_active)
 			nv_operator(cap);
@@ -3229,21 +3553,30 @@ nv_zet(cmdarg_T *cap)
 		break;
 
 		// "zo": open fold at cursor or Visual area
-    case 'o':	if (VIsual_active)
+    case 'o':	// A resumed fold-open committed to the Visual area.
+		if (!visual_commit_check(cap))
+		    break;
+		if (VIsual_active)
 		    nv_operator(cap);
 		else
 		    openFold(curwin->w_cursor.lnum, cap->count1);
 		break;
 
 		// "zO": open fold recursively
-    case 'O':	if (VIsual_active)
+    case 'O':	// A resumed fold-open committed to the Visual area.
+		if (!visual_commit_check(cap))
+		    break;
+		if (VIsual_active)
 		    nv_operator(cap);
 		else
 		    openFoldRecurse(curwin->w_cursor.lnum);
 		break;
 
 		// "zc": close fold at cursor or Visual area
-    case 'c':	if (VIsual_active)
+    case 'c':	// A resumed fold-close committed to the Visual area.
+		if (!visual_commit_check(cap))
+		    break;
+		if (VIsual_active)
 		    nv_operator(cap);
 		else
 		    closeFold(curwin->w_cursor.lnum, cap->count1);
@@ -3251,7 +3584,10 @@ nv_zet(cmdarg_T *cap)
 		break;
 
 		// "zC": close fold recursively
-    case 'C':	if (VIsual_active)
+    case 'C':	// A resumed fold-close committed to the Visual area.
+		if (!visual_commit_check(cap))
+		    break;
+		if (VIsual_active)
 		    nv_operator(cap);
 		else
 		    closeFoldRecurse(curwin->w_cursor.lnum);
@@ -3328,7 +3664,7 @@ nv_zet(cmdarg_T *cap)
 
     case '=':	// "z=": suggestions for a badly spelled word
 		if (!checkclearop(cap->oap))
-		    spell_suggest((int)cap->count0);
+		    spell_suggest((int)cap->count0, cap);
 		break;
 #endif
 
@@ -3798,6 +4134,8 @@ nv_ident(cmdarg_T *cap)
     // The "]", "CTRL-]" and "K" commands accept an argument in Visual mode.
     if (cmdchar == ']' || cmdchar == Ctrl_RSB || cmdchar == 'K')
     {
+	if (!visual_commit_check(cap))
+	    return;
 	if (VIsual_active && get_visual_text(cap, &ptr, &n) == FAIL)
 	    return;
 	if (checkclearopq(cap->oap))
@@ -4406,6 +4744,8 @@ nv_gotofile(cmdarg_T *cap)
     char_u	*ptr;
     linenr_T	lnum = -1;
 
+    if (!visual_commit_check(cap))
+	return;
     if (check_text_or_curbuf_locked(cap->oap))
 	return;
 
@@ -4793,10 +5133,67 @@ nv_brackets(cmdarg_T *cap)
     pos_T	old_pos;	    // cursor position before command
     int		flag;
     long	n;
+    int		right_visual;
+
+    // Right presses use the existing selection for endpoint adjustment or
+    // popup context.  Ctrl/Shift presses instead issue a tag/search command.
+    // Modified multi-clicks are ignored except Alt-right with a non-popup
+    // mousemodel, matching do_mouse() before its selection handling.
+    right_visual = cap->nchar == K_RIGHTMOUSE
+	&& (mod_mask & (MOD_MASK_CTRL | MOD_MASK_SHIFT)) == 0
+	&& ((mod_mask & MOD_MASK_MULTI_CLICK) == 0
+	    || (mod_mask & (MOD_MASK_ALT | MOD_MASK_META)) == 0
+	    || ((mod_mask & MOD_MASK_ALT) && !mouse_model_popup()));
+#if defined(FEAT_GUI_MSWIN) || defined(FEAT_GUI_HAIKU)
+    // These GUIs show popup menus on release and ignore the press.
+    if (gui.in_use && mouse_model_popup())
+	right_visual = FALSE;
+#endif
+#ifndef FEAT_MENU
+    // Without menus only a supported GUI's popup_setpos can use the area.
+    if (mouse_model_popup()
+# if defined(FEAT_GUI_MOTIF) || defined(FEAT_GUI_GTK) \
+	    || defined(FEAT_GUI_MSWIN) || defined(FEAT_GUI_PHOTON)
+	    && STRCMP(p_mousem, "popup_setpos") != 0
+# endif
+       )
+	right_visual = FALSE;
+#endif
+
+    // popup mousemodels convert Shift/Alt-left to a selection-extending
+    // right gesture after popup dispatch, even on backends ignoring a raw
+    // right press.  Ctrl-left retains its independent tag-jump semantics.
+    if (cap->nchar == K_LEFTMOUSE && mouse_model_popup()
+	    && (mod_mask & MOD_MASK_CTRL) == 0
+	    && (mod_mask & (MOD_MASK_SHIFT | MOD_MASK_ALT)) != 0)
+	right_visual = TRUE;
 
     cap->oap->motion_type = MCHAR;
     cap->oap->inclusive = FALSE;
     old_pos = curwin->w_cursor;
+    // Puts, a middle press and "[f"/"]f" can consume selected text:
+    // authorize the resumed operation before the cursor coladd is
+    // cleared below, so an operation rejected for a vanished Visual
+    // commitment leaves a callback-established cursor coladd
+    // untouched (virtualedit coladd is editor-visible state).
+    // do_mouse() ignores modified middle presses and middle drag/release;
+    // a pending operator also makes it cancel without consuming Visual text.
+    // Ctrl-left can construct a fresh CTRL-] consuming the selection.  Check
+    // its parent before do_mouse() can stuff that independently dispatched key.
+    if ((cap->nchar == 'p' || cap->nchar == 'P' || cap->nchar == 'f'
+	    || right_visual
+	    || (cap->nchar == K_LEFTMOUSE && (mod_mask & MOD_MASK_CTRL)
+		&& ((mod_mask & MOD_MASK_MULTI_CLICK) == 0
+		    || (mouse_model_popup()
+			&& (mod_mask & (MOD_MASK_SHIFT | MOD_MASK_ALT)))))
+	    || (cap->resumed && cap->nchar == K_LEFTDRAG
+		&& normal_input_cont.mouse_click && mod_mask == 0
+		&& mouse_has(MOUSE_VISUAL))
+	    || (cap->nchar == K_MIDDLEMOUSE && cap->oap->op_type == OP_NOP
+		&& (mod_mask & (MOD_MASK_SHIFT | MOD_MASK_CTRL | MOD_MASK_ALT
+						    | MOD_MASK_META)) == 0))
+	    && !visual_commit_check(cap))
+	return;
     curwin->w_cursor.coladd = 0;    // TODO: don't do this for an error.
 
     // "[f" or "]f" : Edit file under the cursor (same as "gf")
@@ -4906,9 +5303,9 @@ nv_brackets(cmdarg_T *cap)
     // indent adjustment.  Any other button just does as usual.
     else if (cap->nchar >= K_RIGHTRELEASE && cap->nchar <= K_LEFTMOUSE)
     {
-	(void)do_mouse(cap->oap, cap->nchar,
+	(void)do_mouse_with_event(cap->oap, cap->nchar,
 		       (cap->cmdchar == ']') ? FORWARD : BACKWARD,
-		       cap->count1, PUT_FIXINDENT);
+		       cap->count1, PUT_FIXINDENT, cap->mouse_event);
     }
 
 #ifdef FEAT_FOLDING
@@ -5169,6 +5566,12 @@ nv_replace(cmdarg_T *cap)
     int		had_ctrl_v;
     long	n;
 
+    // A resumed replace committed to the Visual selection; a plain
+    // single-character replace after its loss would be a different
+    // operation on different text.
+    if (!visual_commit_check(cap))
+	return;
+
     if (checkclearop(cap->oap))
 	return;
 #ifdef FEAT_JOB_CHANNEL
@@ -5184,6 +5587,10 @@ nv_replace(cmdarg_T *cap)
     {
 	had_ctrl_v = Ctrl_V;
 	cap->nchar = get_literal(FALSE);
+	// Literal input is blocking but still runs timer/channel callbacks.
+	// Recheck before choosing Visual versus plain replacement semantics.
+	if (!visual_commit_check(cap))
+	    return;
 	// Don't redo a multibyte character with CTRL-V.
 	if (cap->nchar > DEL)
 	    had_ctrl_v = NUL;
@@ -5422,6 +5829,8 @@ v_swap_corners(int cmdchar)
     static void
 nv_Replace(cmdarg_T *cap)
 {
+    if (!visual_commit_check(cap))
+	return;
     if (VIsual_active)		// "R" is replace lines
     {
 	cap->cmdchar = 'c';
@@ -5451,6 +5860,11 @@ nv_Replace(cmdarg_T *cap)
     static void
 nv_vreplace(cmdarg_T *cap)
 {
+    // Same commitment as "r": virtual replace applies to the Visual
+    // selection it was suspended with.
+    if (!visual_commit_check(cap))
+	return;
+
     if (VIsual_active)
     {
 	cap->cmdchar = 'r';
@@ -6069,6 +6483,8 @@ nv_gv_cmd(cmdarg_T *cap)
     pos_T	tpos;
     int		i;
 
+    if (!visual_commit_check(cap))
+	return;
     if (curbuf->b_visual.vi_start.lnum == 0
 	    || curbuf->b_visual.vi_start.lnum > curbuf->b_ml.ml_line_count
 	    || curbuf->b_visual.vi_end.lnum == 0)
@@ -6331,6 +6747,10 @@ nv_gi_cmd(cmdarg_T *cap)
 {
     int		i;
 
+    // nv_edit() retains the Visual text-object prerequisite after the
+    // command rewrite to 'i'; authorize before moving to the insert mark.
+    if (!visual_commit_check(cap))
+	return;
     if (curbuf->b_last_insert.lnum != 0)
     {
 	curwin->w_cursor = curbuf->b_last_insert;
@@ -6360,6 +6780,8 @@ nv_g_cmd(cmdarg_T *cap)
     {
     case Ctrl_A:
     case Ctrl_X:
+	if (!visual_commit_check(cap))
+	    break;
 #ifdef MEM_PROFILE
     // "g^A": dump log of used memory.
 	if (!VIsual_active && cap->nchar == Ctrl_A)
@@ -6413,6 +6835,8 @@ nv_g_cmd(cmdarg_T *cap)
     case 'h':
     case 'H':
     case Ctrl_H:
+	if (!visual_commit_check(cap))
+	    break;
 	cap->cmdchar = cap->nchar + ('v' - 'h');
 	cap->arg = TRUE;
 	nv_visual(cap);
@@ -6423,6 +6847,8 @@ nv_g_cmd(cmdarg_T *cap)
     // "gN" selects previous match
     case 'N':
     case 'n':
+	if (!visual_commit_check(cap))
+	    break;
 	if (!current_search(cap->count1, cap->nchar == 'n'))
 	    clearopbeep(oap);
 	break;
@@ -6521,6 +6947,8 @@ nv_g_cmd(cmdarg_T *cap)
 
     // "g CTRL-G": display info about cursor position
     case Ctrl_G:
+	if (!visual_commit_check(cap))
+	    break;
 	cursor_pos_info(NULL);
 	break;
 
@@ -6630,7 +7058,7 @@ nv_g_cmd(cmdarg_T *cap)
     case K_X2DRAG:
     case K_X2RELEASE:
 	mod_mask = MOD_MASK_CTRL;
-	(void)do_mouse(oap, cap->nchar, BACKWARD, cap->count1, 0);
+	(void)do_mouse_with_event(oap, cap->nchar, BACKWARD, cap->count1, 0, cap->mouse_event);
 	break;
 
     case K_IGNORE:
@@ -6843,6 +7271,17 @@ nv_tilde(cmdarg_T *cap)
 nv_operator(cmdarg_T *cap)
 {
     int	    op_type;
+
+    // A resumed operator command that committed to a Visual
+    // selection must not become an ordinary pending operator
+    // when that context vanished while WAITed: the motion that
+    // completes it would operate on unrelated text.  Decline
+    // before any operator state is established; the turn cancels
+    // the dead command.  Fresh commands and a live commitment
+    // (selection still active in the same buffer) pass unchanged,
+    // keeping the live geometry.
+    if (!visual_commit_check(cap))
+	return;
 
     op_type = get_op_type(cap->cmdchar, cap->nchar);
 #ifdef FEAT_JOB_CHANNEL
@@ -7382,6 +7821,20 @@ nv_edit(cmdarg_T *cap)
 
     // in Visual mode and after an operator "a" and "i" are for text objects
     else if ((cap->cmdchar == 'a' || cap->cmdchar == 'i')
+	    && cap->resumed
+	    && normal_input_cont.vis_bufref.br_buf != NULL
+	    && !committed_visual_ok())
+    {
+	// A resumed text object committed to the Visual selection it was
+	// suspended with: without that context the read would silently
+	// degrade to insert mode or a new selection instead of operating
+	// on the committed one.
+	normal_dispatch_declined = TRUE;
+	return;
+    }
+
+    // in Visual mode and after an operator "a" and "i" are for text objects
+    else if ((cap->cmdchar == 'a' || cap->cmdchar == 'i')
 	    && (cap->oap->op_type != OP_NOP || VIsual_active))
     {
 	nv_object(cap);
@@ -7680,6 +8133,10 @@ nv_at(cmdarg_T *cap)
 #endif
     while (cap->count1-- && !got_int)
     {
+	if ((cap->nchar == ':'
+		|| (cap->nchar == '@' && get_execreg_lastc() == ':'))
+		&& !visual_commit_check(cap))
+	    return;
 	if (do_execreg(cap->nchar, FALSE, FALSE, FALSE) == FAIL)
 	{
 	    clearopbeep(cap->oap);
@@ -7706,6 +8163,11 @@ nv_halfpage(cmdarg_T *cap)
     static void
 nv_join(cmdarg_T *cap)
 {
+    // A resumed join committed to joining the Visual selection, not
+    // whatever lines happen to be under the cursor now.
+    if (!visual_commit_check(cap))
+	return;
+
     if (VIsual_active)	// join the visual lines
     {
 	nv_operator(cap);
@@ -7776,6 +8238,11 @@ nv_put_opt(cmdarg_T *cap, int fix_indent)
 	    clearopbeep(cap->oap);
 	return;
     }
+
+    // A resumed put committed to replacing the Visual selection it was
+    // suspended with, not to putting at some unrelated cursor.
+    if (!visual_commit_check(cap))
+	return;
 
 #ifdef FEAT_JOB_CHANNEL
     if (bt_prompt(curbuf) && !prompt_curpos_editable())
