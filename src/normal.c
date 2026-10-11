@@ -312,11 +312,23 @@ typedef enum
     NORMAL_COUNT_CTRL_W
 } normal_count_phase_T;
 
+typedef enum
+{
+    NORMAL_HANDLER_NONE,
+    NORMAL_HANDLER_ZGRAN,
+    NORMAL_HANDLER_ZCOUNT,
+    NORMAL_HANDLER_SELREG
+} normal_handler_phase_T;
+
 typedef struct
 {
     int			active;
     // NONE uses the suffix helper; otherwise the next prelude read is owned.
     normal_count_phase_T count_phase;
+    normal_handler_phase_T handler_phase;
+    int			handler_suspended;
+    long		zcount_n;
+    pos_T		old_pos;
     int			ctrl_w;
     int			set_prevcount;
     // TRUE from an accepted resume until the resumed command
@@ -430,6 +442,8 @@ vim_normal_discard_continuation(void)
     normal_input_cont.mouse_owner = NULL;
     normal_input_cont.active = FALSE;
     normal_input_cont.count_phase = NORMAL_COUNT_NONE;
+    normal_input_cont.handler_phase = NORMAL_HANDLER_NONE;
+    normal_input_cont.handler_suspended = FALSE;
     normal_input_cont.executing = FALSE;
     morechars_cont.phase = NORMAL_MORECHARS_NONE;
     (void)take_morechars_resume();
@@ -526,6 +540,7 @@ vim_normal_resume_validate(oparg_T *oap)
     if (!normal_input_cont.active)
 	return FALSE;
     if (normal_input_cont.count_phase == NORMAL_COUNT_NONE
+	    && normal_input_cont.handler_phase == NORMAL_HANDLER_NONE
 	    && morechars_cont.phase == NORMAL_MORECHARS_NONE)
 	return FALSE;
     // The recorded command must belong to this driver's persistent
@@ -542,6 +557,35 @@ vim_normal_resume_validate(oparg_T *oap)
     // record must have captured none, and vice versa: an operator that
     // vanished (or appeared) while WAITed is a dead command.
     return normal_operator_buffer_valid(oap);
+}
+
+/*
+ * Handler read with a per-invocation yield result.  The handler is
+ * re-invoked on resume, so unwind its temporary input policy before
+ * returning WAIT and reapply it at the handler's read site.
+ */
+    static int
+normal_handler_getc(cmdarg_T *cap, normal_handler_phase_T phase)
+{
+    int c;
+    int owner_here = !normal_input_cont.active || cap->resumed;
+
+    if (owner_here)
+    {
+	(void)vim_input_take_yield_arm();
+	vim_input_arm_yield();
+    }
+    c = plain_vgetc();
+    if (owner_here && !vim_input_take_yield_arm()
+	    && vim_input_request_is_waiting(&vim_cur_input_request))
+    {
+	--no_mapping;
+	--allow_keys;
+	normal_input_cont.handler_phase = phase;
+	normal_input_cont.handler_suspended = TRUE;
+	return NUL;
+    }
+    return c;
 }
 
 /*
@@ -1231,6 +1275,7 @@ normal_cmd(
 	 * alone until the command completes, re-suspends, or the
 	 * dispatch declines. */
 	normal_input_cont.executing = TRUE;
+	normal_input_cont.handler_suspended = FALSE;
 	if (normal_input_cont.count_phase != NORMAL_COUNT_NONE)
 	{
 	    resume_count_phase = normal_input_cont.count_phase;
@@ -1240,6 +1285,12 @@ normal_cmd(
 	    goto resume_count;
 	}
 	idx = normal_input_cont.idx;
+	if (normal_input_cont.handler_phase != NORMAL_HANDLER_NONE)
+	{
+	    old_pos = normal_input_cont.old_pos;
+	    vim_input_arm_resume();
+	    goto resume_handler;
+	}
 	morechars_resume_armed = TRUE;
 	goto resume_dispatch;
     }
@@ -1475,9 +1526,9 @@ resume_dispatch:
     if (morechars_suspended)
     {
 normal_suspended:
-	/* The count or suffix helper returned this invocation's WAIT.
-	 * Bind this lower WAIT to the continuation and persist the
-	 * progressed command phase/prefix state.  Every suspend of the
+	/* A count, suffix, or handler read returned this invocation's WAIT.
+	 * Bind this lower WAIT to the continuation and persist the progressed
+	 * command phase/prefix state.  Every suspend of the
 	 * resuming invocation updates the record (a second wait within
 	 * one logical command, e.g. 'g' then 'r', must persist the
 	 * progressed read, not the first one).  A nested normal_cmd()
@@ -1505,6 +1556,8 @@ normal_suspended:
 	    normal_input_cont.need_flushbuf = need_flushbuf;
 	    normal_input_cont.old_col = old_col;
 	    normal_input_cont.save_did_cursorhold = save_did_cursorhold;
+	    if (normal_input_cont.handler_phase != NORMAL_HANDLER_NONE)
+		normal_input_cont.old_pos = old_pos;
 	    if (fresh_record)
 	    {
 		// These belong to the command whose prefix was consumed.
@@ -1619,8 +1672,17 @@ normal_suspended:
 
     // Execute the command!
     // Call the command function found in the commands table.
+resume_handler:
+    State = MODE_NORMAL;
+    if (!normal_input_cont.active || ca.resumed)
+	normal_input_cont.handler_suspended = FALSE;
     ca.arg = nv_cmds[idx].cmd_arg;
     (nv_cmds[idx].cmd_func)(&ca);
+
+    if (normal_input_cont.handler_suspended)
+	goto normal_suspended;
+    else if (did_resume_input)
+	normal_input_cont.handler_phase = NORMAL_HANDLER_NONE;
     if (did_resume_input)
     {
 	if (normal_dispatch_declined)
@@ -3264,7 +3326,11 @@ nv_z_get_count(cmdarg_T *cap, int *nchar_arg)
     // "z123{nchar}": edit the count before obtaining {nchar}
     if (checkclearop(cap->oap))
 	return FALSE;
-    n = nchar - '0';
+    if (cap->resumed
+	    && normal_input_cont.handler_phase == NORMAL_HANDLER_ZCOUNT)
+	n = normal_input_cont.zcount_n;
+    else
+	n = nchar - '0';
 
     for (;;)
     {
@@ -3273,7 +3339,12 @@ nv_z_get_count(cmdarg_T *cap, int *nchar_arg)
 #endif
 	++no_mapping;
 	++allow_keys;   // no mapping for nchar, but allow key codes
-	nchar = plain_vgetc();
+	nchar = normal_handler_getc(cap, NORMAL_HANDLER_ZCOUNT);
+	if (normal_input_cont.handler_suspended)
+	{
+	    normal_input_cont.zcount_n = n;
+	    return FALSE;
+	}
 	LANGMAP_ADJUST(nchar, TRUE);
 	--no_mapping;
 	--allow_keys;
@@ -3337,7 +3408,9 @@ nv_zg_zw(cmdarg_T *cap, int nchar)
     {
 	++no_mapping;
 	++allow_keys;   // no mapping for nchar, but allow key codes
-	nchar = plain_vgetc();
+	nchar = normal_handler_getc(cap, NORMAL_HANDLER_ZGRAN);
+	if (normal_input_cont.handler_suspended)
+	    return FAIL;
 	if (!visual_commit_check(cap))
 	{
 	    --no_mapping;
@@ -7299,7 +7372,9 @@ nv_redo_or_register(cmdarg_T *cap)
 	// Get register name
 	++no_mapping;
 	++allow_keys;
-	reg = plain_vgetc();
+	reg = normal_handler_getc(cap, NORMAL_HANDLER_SELREG);
+	if (normal_input_cont.handler_suspended)
+	    return;
 	LANGMAP_ADJUST(reg, TRUE);
 	--no_mapping;
 	--allow_keys;

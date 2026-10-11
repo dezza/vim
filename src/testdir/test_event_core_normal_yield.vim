@@ -258,6 +258,139 @@ func Test_normal_yield_mapping_complete()
   call delete('.Xexp_map2_in.txt.swp')
 endfunc
 
+" A handler-level wait suspends past dispatch: "zu" parks in the spell
+" granularity read with WAIT, ESC aborts it, and the editor stays usable.
+func Test_normal_yield_zgranularity()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_zgran.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb'], 'Xexp_zgran_in.txt')
+  call delete('Xexp_zgran_pos.txt')
+  call delete('.Xexp_zgran_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_zgran_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, 'zu')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call assert_match('^EXP WAIT', readfile(log)[0])
+  call assert_equal([], filter(copy(readfile(log)), 'v:val =~# "^EXP EXEC"'))
+
+  " Any granularity char outside gGwW aborts the command; the editor
+  " stays usable.
+  call term_sendkeys(buf, 'z')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP EXEC"')) == 1)})
+  call assert_match('^EXP EXEC .*cmd=122 nchar=117 extra=0$',
+        \ readfile(log)[-1])
+  call term_sendkeys(buf, 'j')
+  call term_sendkeys(buf, ":call writefile([string(line('.')) . ':' . string(col('.'))], 'Xexp_zgran_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_zgran_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['2:1'], readfile('Xexp_zgran_pos.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_zgran_in.txt')
+  call delete('Xexp_zgran_pos.txt')
+  call delete('.Xexp_zgran_in.txt.swp')
+endfunc
+
+" Multi-digit z-counts accumulate across the yield: "z12" suspends with
+" WAIT, CR resumes with the full height instead of re-deriving it.
+func Test_normal_yield_zcount()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_zcount.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb', 'ccc'], 'Xexp_zcount_in.txt')
+  call delete('Xexp_zcount_pos.txt')
+  call delete('.Xexp_zcount_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_zcount_in.txt',
+        \ #{rows: 20,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, 'z12')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call assert_match('^EXP WAIT', readfile(log)[0])
+  call assert_equal([], filter(copy(readfile(log)), 'v:val =~# "^EXP EXEC"'))
+
+  call term_sendkeys(buf, "\<CR>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP EXEC"')) == 1)})
+  call assert_match('^EXP EXEC .*cmd=122 nchar=49 extra=0$',
+        \ readfile(log)[-1])
+  call term_sendkeys(buf, ":call writefile([string(winheight(0))], 'Xexp_zcount_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_zcount_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['12'], readfile('Xexp_zcount_pos.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_zcount_in.txt')
+  call delete('Xexp_zcount_pos.txt')
+  call delete('.Xexp_zcount_in.txt.swp')
+endfunc
+
+" Select-mode register input suspends and resumes; a later gJ reuses a
+" fresh continuation.
+func Test_normal_yield_select_register()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_selreg.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb'], 'Xexp_selreg_in.txt')
+  call delete('Xexp_selreg_out.txt')
+  call delete('.Xexp_selreg_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_selreg_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, 'v')
+  call TermWait(buf, 200)
+  call term_sendkeys(buf, "\<C-G>")
+  call TermWait(buf, 200)
+  call term_sendkeys(buf, "\<C-R>")
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call assert_match('^EXP WAIT', readfile(log)[0])
+
+  call term_sendkeys(buf, 'a')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP EXEC"')) == 1)})
+  call assert_match('^EXP EXEC .*cmd=18 nchar=0 extra=0$',
+        \ readfile(log)[-1])
+  call term_sendkeys(buf, "\<ESC>")
+  call TermWait(buf, 200)
+  call term_sendkeys(buf, 'g')
+  call WaitForAssert({-> assert_true(len(readfile(log)) >= 4)})
+  call term_sendkeys(buf, 'J')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP EXEC .*cmd=103 nchar=74"')) == 1)})
+  call term_sendkeys(buf, ":w! Xexp_selreg_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_selreg_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['aaabbb'], readfile('Xexp_selreg_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_selreg_in.txt')
+  call delete('Xexp_selreg_out.txt')
+  call delete('.Xexp_selreg_in.txt.swp')
+endfunc
+
 func Test_normal_yield_disabled_legacy()
   CheckRunVimInTerminal
 
@@ -3413,6 +3546,8 @@ func s:VisualConsumerLoss(kind, command, suffix)
   if a:kind == 'spellundo'
     call assert_false(filereadable(cb))
     call term_sendkeys(buf, 'u')
+    call WaitForAssert({-> assert_equal(2,
+          \ len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))})
   endif
   if a:kind == 'spellinit'
     call WaitForAssert({-> assert_true(filereadable(ready))})
@@ -3435,8 +3570,13 @@ func s:VisualConsumerLoss(kind, command, suffix)
         \ 'v:val =~# "^EXP ABANDON" || v:val =~# "^EXP EXEC"')) == 1)})
   let events = ['EXP WAIT deadline=1',
         \ 'EXP COUNTERS no_mapping=0 allow_keys=0',
-        \ 'EXP RESUME', 'EXP ABANDON']
-  call assert_equal(events, readfile(log))
+        \ 'EXP RESUME']
+  if a:kind == 'spellundo'
+    call extend(events, ['EXP WAIT deadline=1',
+          \ 'EXP COUNTERS no_mapping=0 allow_keys=0', 'EXP RESUME'])
+  endif
+  call add(events, 'EXP ABANDON')
+  call assert_equal(events, readfile(log), 'consumer kind=' .. a:kind)
   if a:kind =~# '^rightmouse_popup'
     call assert_false(filereadable(menu))
   endif
@@ -5332,4 +5472,61 @@ func Test_normal_yield_zero_mapping_timeout()
   call delete('Xexp_ztmo_out.txt')
   call delete('Xexp_ztmo_ready.txt')
   call delete('.Xexp_ztmo_in.txt.swp')
+endfunc
+
+" C2 regression: handler waits must not leak no_mapping/allow_keys.
+" The z-height read suspends with entry increments held; on suspension
+" they are unwound (the resume re-invokes the handler from its top and
+" re-applies them).  Before the fix the resume re-incremented on top
+" of the held ones and released only once, leaking +1 per completion:
+" a subsequent mapped key then silently fails to map.  Here F2->j must
+" still move after a z-height session across WAITs (unmapped F2 would
+" only beep, leaving the cursor put).
+func Test_normal_yield_zcount_keeps_mapping()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_zleak.log'
+  call delete(log)
+  call writefile(['aaaaa', 'bbbbb', 'ccccc', 'ddddd', 'eeeee'],
+        \ 'Xexp_zleak_in.txt')
+  call delete('Xexp_zleak_pos.txt')
+  call delete('.Xexp_zleak_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_zleak_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, ":nnoremap \<F2> j\<CR>")
+  call term_sendkeys(buf, ":call writefile(['ready'], 'Xexp_zleak_ready.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_zleak_ready.txt'))})
+  call delete('Xexp_zleak_ready.txt')
+  call delete(log)
+
+  " z-height session across two WAITs (NCHAR then ZCOUNT).
+  call term_sendkeys(buf, 'z')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, '1')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call term_sendkeys(buf, "\<CR>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP EXEC"')) == 1)})
+
+  " A mapped key must still map after the session completed.
+  call term_sendkeys(buf, "\<F2>")
+  call TermWait(buf, 300)
+  call term_sendkeys(buf, ":call writefile([string(line('.'))], 'Xexp_zleak_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_zleak_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['2'], readfile('Xexp_zleak_pos.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_zleak_in.txt')
+  call delete('Xexp_zleak_pos.txt')
+  call delete('Xexp_zleak_ready.txt')
+  call delete('.Xexp_zleak_in.txt.swp')
 endfunc
