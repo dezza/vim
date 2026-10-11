@@ -131,6 +131,44 @@ test_deadline_selection(void)
     assert(deadline.at == UVARNUM_MAX);
 }
 
+    /*
+     * S3 regression: vim_deadline_min() orders by value, never by two
+     * clock samples.  Two close ABSOLUTE deadlines must keep their
+     * timestamp order even when the clock advances between any reads;
+     * the old double time_left() comparison could invert them.
+     */
+    static void
+test_deadline_min_ordering(void)
+{
+    fake_clock_T fake_clock = { 1000 };
+    vim_loop_clock_T clock = { fake_now, &fake_clock };
+    vim_deadline_T early, late, inf, imm, won;
+
+    early = vim_deadline_from_timeout(&clock, 100);   // at 1100
+    late = vim_deadline_from_timeout(&clock, 101);    // at 1101
+    inf = vim_deadline_from_timeout(&clock, -1);
+    imm = vim_deadline_from_timeout(&clock, 0);
+
+    /* Advancing clock between the comparisons must not matter. */
+    fake_clock.now = 1099;
+    won = vim_deadline_min(&clock, early, late);
+    assert(won.at == early.at);
+    fake_clock.now = 1100;
+    won = vim_deadline_min(&clock, late, early);
+    assert(won.at == early.at);
+    /* Expired ABSOLUTE still sorts before live ABSOLUTE. */
+    fake_clock.now = 5000;
+    won = vim_deadline_min(&clock, early, late);
+    assert(won.at == early.at);
+
+    assert(vim_deadline_min(&clock, inf, late).at == late.at);
+    assert(vim_deadline_min(&clock, early, inf).at == early.at);
+    assert(vim_deadline_min(&clock, imm, late).kind
+						== VIM_DEADLINE_IMMEDIATE);
+    assert(vim_deadline_min(&clock, late, imm).kind
+						== VIM_DEADLINE_IMMEDIATE);
+}
+
     static void
 test_empty_immediate_wait(void)
 {
@@ -1325,6 +1363,7 @@ main(void)
     test_driver_turn_resume_missing_records();
     test_driver_turn_resume_releases_held_wait();
     test_deadline_selection();
+    test_deadline_min_ordering();
     test_empty_immediate_wait();
     test_ready_and_timeout();
     test_immediate_ready();

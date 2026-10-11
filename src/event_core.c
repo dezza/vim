@@ -88,6 +88,23 @@ vim_deadline_from_timeout(const vim_loop_clock_T *clock, long timeout)
     return deadline;
 }
 
+    vim_deadline_T
+vim_deadline_min(
+	const vim_loop_clock_T *clock UNUSED,
+	vim_deadline_T a,
+	vim_deadline_T b)
+{
+    /* INFINITE never expires: anything else beats it.  All other kinds
+     * carry their expiry in .at (IMMEDIATE is at == 0, expired ABSOLUTE
+     * sorts by its timestamp like any other): the smaller stamp expires
+     * first, with no clock read. */
+    if (a.kind == VIM_DEADLINE_INFINITE)
+	return b;
+    if (b.kind == VIM_DEADLINE_INFINITE)
+	return a;
+    return a.at <= b.at ? a : b;
+}
+
     long
 vim_deadline_time_left(
 	const vim_loop_clock_T *clock,

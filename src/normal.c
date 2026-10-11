@@ -248,7 +248,8 @@ typedef enum
 {
     NORMAL_MORECHARS_NONE,
     NORMAL_MORECHARS_NCHAR,
-    NORMAL_MORECHARS_EXTRA
+    NORMAL_MORECHARS_EXTRA,
+    NORMAL_MORECHARS_CTRLBSL
 } normal_morechars_phase_T;
 
 typedef struct
@@ -258,6 +259,10 @@ typedef struct
     int				lit;
     int				cp_extra;	// EXTRA only: wait reads
 						// cap->extra_char, not nchar
+    vim_deadline_T		ctrlbsl_deadline; // CTRLBSL only: poll expiry
+						// set once
+    long			ctrlbsl_towait;	// CTRLBSL only: poll timeout
+						// (ms) set with deadline
 } normal_morechars_cont_T;
 
 /*
@@ -407,6 +412,15 @@ take_morechars_resume(void)
 
     morechars_resume_armed = FALSE;
     return armed;
+}
+
+    static int
+ctrlbsl_expired(void)
+{
+    return morechars_cont.phase == NORMAL_MORECHARS_CTRLBSL
+	&& morechars_cont.ctrlbsl_deadline.kind == VIM_DEADLINE_ABSOLUTE
+	&& vim_deadline_time_left(vim_loop_monotonic_clock(),
+				  morechars_cont.ctrlbsl_deadline) <= 0;
 }
 
     void
@@ -775,6 +789,7 @@ normal_cmd_get_more_chars(
     int		lit = FALSE;	// get extra character literally
     int		langmap_active = FALSE;    // using :lmap mappings
     int		lang;		// getting a text character
+    long	towait;
 #ifdef HAVE_INPUT_METHOD
     int		save_smd;	// saved value of p_smd
 #endif
@@ -789,7 +804,8 @@ normal_cmd_get_more_chars(
 	 * restore the wait-site locals and re-apply the setups below
 	 * before the recorded read.  Arm the input-level resume token:
 	 * this turn's first vgetorpeek() is the recorded owner, so it
-	 * must restore (not refuse) the suspended logical request. */
+	 * must restore (not refuse) the suspended logical request.  A
+	 * CTRLBSL wait rejoins its poll below. */
 	repl = morechars_cont.repl;
 	lit = morechars_cont.lit;
 	/* Reset the applied setup flags first, then rebuild them from the
@@ -808,9 +824,17 @@ normal_cmd_get_more_chars(
 	    cp = morechars_cont.cp_extra ? &cap->extra_char : &cap->nchar;
 	    lang = (repl || (nv_cmds[idx_arg].cmd_flags & NV_LANG));
 	}
-	// Re-apply the entry setup unwound before WAIT.
+	// Re-apply the entry setup unwound before WAIT (including
+	// CTRLBSL, which owns no other temporary state).
 	++no_mapping;
 	++allow_keys;
+	if (morechars_cont.phase == NORMAL_MORECHARS_CTRLBSL)
+	{
+	    cp = &cap->extra_char;
+	    lang = repl || (nv_cmds[idx_arg].cmd_flags & NV_LANG);
+	    towait = morechars_cont.ctrlbsl_towait;
+	    goto resume_ctrlbsl;
+	}
 	if (morechars_cont.phase == NORMAL_MORECHARS_EXTRA)
 	    goto resume_extra_setup;
 	goto resume_nchar;
@@ -1056,14 +1080,67 @@ resume_extra_setup:
 	    cap->oap->op_type = get_op_type(*cp, NUL);
 	else if (*cp == Ctrl_BSL)
 	{
-	    long towait = (p_ttm >= 0 ? p_ttm : p_tm);
+	    if (morechars_cont.phase == NORMAL_MORECHARS_CTRLBSL)
+		towait = morechars_cont.ctrlbsl_towait;
+	    else
+		towait = p_ttm >= 0 ? p_ttm : p_tm;
 
-	    // There is a busy wait here when typing "f<C-\>" and then
-	    // something different from CTRL-N.  Can't be avoided.
-	    while ((c = vpeekc()) <= 0 && towait > 0L)
+resume_ctrlbsl:
+	    // Poll for the key name without consuming it.  In external mode,
+	    // suspend with an absolute deadline and resume by peeking again.
+	    // Legacy mode retains the bounded sleep poll.
+	    c = vpeekc();
+	    if (c <= 0 && towait > 0 && !ctrlbsl_expired()
+		    && owner_here && vim_input_yield_allowed())
 	    {
-		do_sleep(towait > 50L ? 50L : towait, FALSE);
-		towait -= 50L;
+		(void)vim_input_take_yield_arm();
+		vim_input_arm_yield();
+		c = plain_vgetc();
+		{
+		    int yielded_here = !vim_input_take_yield_arm();
+
+		    if (yielded_here
+			    && vim_input_request_is_waiting(
+						    &vim_cur_input_request))
+		    {
+			--no_mapping;
+			--allow_keys;
+			if (morechars_cont.phase == NORMAL_MORECHARS_NONE
+				    || resumed_here)
+			{
+			    if (morechars_cont.phase
+				    != NORMAL_MORECHARS_CTRLBSL)
+			    {
+				morechars_cont.repl = repl;
+				morechars_cont.lit = lit;
+				morechars_cont.ctrlbsl_deadline =
+				    vim_deadline_from_timeout(
+					vim_loop_monotonic_clock(), towait);
+				morechars_cont.ctrlbsl_towait = towait;
+			    }
+			    morechars_cont.phase = NORMAL_MORECHARS_CTRLBSL;
+			    vim_cur_input_request.deadline = vim_deadline_min(
+				    vim_loop_monotonic_clock(),
+				    vim_cur_input_request.deadline,
+				    morechars_cont.ctrlbsl_deadline);
+			}
+			*suspended = TRUE;
+			return idx;
+		    }
+		}
+		if (c > 0)
+		    vungetc(c);
+	    }
+	    else if (c <= 0 && towait > 0
+		    && (!owner_here || !vim_input_yield_allowed()))
+	    {
+		// There is a busy wait here when typing "f<C-\>" and then
+		// something different from CTRL-N.  Can't be avoided.
+		while ((c = vpeekc()) <= 0 && towait > 0L)
+		{
+		    do_sleep(towait > 50L ? 50L : towait, FALSE);
+		    towait -= 50L;
+		}
 	    }
 	    if (c > 0)
 	    {

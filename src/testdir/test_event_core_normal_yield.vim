@@ -391,6 +391,137 @@ func Test_normal_yield_select_register()
   call delete('.Xexp_selreg_in.txt.swp')
 endfunc
 
+" The CTRL-\\ key-name poll suspends with an absolute deadline instead of
+" spinning in bounded sleep slices; expiry takes the normal timeout path.
+func Test_normal_yield_ctrlbsl_timeout()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ctrlbsl.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb'], 'Xexp_ctrlbsl_in.txt')
+  call delete('Xexp_ctrlbsl_pos.txt')
+  call delete('.Xexp_ctrlbsl_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ctrlbsl_in.txt',
+	\ #{rows: 10,
+	\   env: #{VIM_EXP_NORMAL_YIELD: '1',
+	\          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, ":set timeoutlen=300\<CR>")
+  call TermWait(buf, 200)
+
+  call term_sendkeys(buf, 'f' .. nr2char(28))
+  call WaitForAssert({-> assert_true(filereadable(log)
+	\ && len(readfile(log)) > 0)})
+  call assert_match('^EXP WAIT deadline=2$', readfile(log)[0])
+
+  " No following key: expiry resumes into the timeout path and leaves
+  " the editor usable.
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+	\ 'v:val =~# "^EXP EXEC"')) == 1)})
+  call assert_match('^EXP EXEC .*cmd=102 nchar=28 extra=0$',
+	\ readfile(log)[-1])
+  call term_sendkeys(buf, ":call writefile([string(line('.')) . ':' . string(col('.'))], 'Xexp_ctrlbsl_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ctrlbsl_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['1:1'], readfile('Xexp_ctrlbsl_pos.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ctrlbsl_in.txt')
+  call delete('Xexp_ctrlbsl_pos.txt')
+  call delete('.Xexp_ctrlbsl_in.txt.swp')
+endfunc
+
+" CTRL-N completes the key-name poll before its deadline and aborts the
+" pending find command exactly once.
+func Test_normal_yield_ctrlbsl_ctrl_n()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ctrlbsl_n.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb'], 'Xexp_ctrlbsl_n_in.txt')
+  call delete('Xexp_ctrlbsl_n_pos.txt')
+  call delete('.Xexp_ctrlbsl_n_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ctrlbsl_n_in.txt',
+	\ #{rows: 10,
+	\   env: #{VIM_EXP_NORMAL_YIELD: '1',
+	\          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, ":set timeoutlen=1000\<CR>")
+  call TermWait(buf, 200)
+  call term_sendkeys(buf, 'f' .. nr2char(28))
+  call WaitForAssert({-> assert_true(filereadable(log)
+	\ && len(readfile(log)) > 0)})
+  call assert_match('^EXP WAIT deadline=2$', readfile(log)[0])
+
+  call term_sendkeys(buf, "\<C-N>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+	\ 'v:val =~# "^EXP EXEC"')) == 1)})
+  call assert_match('^EXP EXEC .*cmd=28 nchar=14 extra=0$',
+	\ readfile(log)[-1])
+  call term_sendkeys(buf, 'j')
+  call term_sendkeys(buf, ":call writefile([string(line('.')) . ':' . string(col('.'))], 'Xexp_ctrlbsl_n_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ctrlbsl_n_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['2:1'], readfile('Xexp_ctrlbsl_n_pos.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ctrlbsl_n_in.txt')
+  call delete('Xexp_ctrlbsl_n_pos.txt')
+  call delete('.Xexp_ctrlbsl_n_in.txt.swp')
+endfunc
+
+" Abandoning a suspended CTRL-\\ poll unwinds mapping policy exactly once.
+func Test_normal_yield_ctrlbsl_abandon_keeps_mapping()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_bsl_abandon.log'
+  call delete(log)
+  call writefile(['aaaaa', 'bbbbb', 'ccccc', 'ddddd', 'eeeee'],
+	\ 'Xexp_bsl_abandon_in.txt')
+  call delete('Xexp_bsl_abandon_pos.txt')
+  call delete('.Xexp_bsl_abandon_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_bsl_abandon_in.txt',
+	\ #{rows: 10,
+	\   env: #{VIM_EXP_NORMAL_YIELD: '1',
+	\          VIM_EXP_DROP_RESUME: '1',
+	\          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaaaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, ":nnoremap <F2> j\<CR>")
+  call term_sendkeys(buf, ":call writefile(['ready'], 'Xexp_bsl_abandon_ready.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_bsl_abandon_ready.txt'))})
+  call delete('Xexp_bsl_abandon_ready.txt')
+  call delete(log)
+
+  call term_sendkeys(buf, 'f' .. nr2char(28))
+  call WaitForAssert({-> assert_true(filereadable(log)
+	\ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+  call assert_equal(['EXP COUNTERS no_mapping=0 allow_keys=0'],
+	\ filter(readfile(log), 'v:val =~# "^EXP COUNTERS"'))
+
+  " DROP_RESUME forces the fresh-turn cancellation path before the next
+  " key.  F2 must still map after the abandoned poll.
+  call term_sendkeys(buf, "\<F2>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+	\ 'v:val =~# "^EXP ABANDON"')) == 1)})
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP RESUME"'))
+  call term_sendkeys(buf, ":call writefile([string(line('.'))], 'Xexp_bsl_abandon_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_bsl_abandon_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['2'], readfile('Xexp_bsl_abandon_pos.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_bsl_abandon_in.txt')
+  call delete('Xexp_bsl_abandon_pos.txt')
+  call delete('Xexp_bsl_abandon_ready.txt')
+  call delete('.Xexp_bsl_abandon_in.txt.swp')
+endfunc
+
 func Test_normal_yield_disabled_legacy()
   CheckRunVimInTerminal
 

@@ -89,6 +89,13 @@ vim_deadline_T vim_deadline_from_timeout(
 				const vim_loop_clock_T *clock, long timeout);
 long vim_deadline_time_left(
 			 const vim_loop_clock_T *clock, vim_deadline_T deadline);
+/* Earlier of two deadlines (IMMEDIATE beats ABSOLUTE beats INFINITE;
+ * earlier ABSOLUTE beats later ABSOLUTE).  Pure value comparison:
+ * ordering two ABSOLUTE deadlines compares their timestamps directly
+ * and reads no clock, so an advancing clock cannot misorder them. */
+vim_deadline_T vim_deadline_min(
+			 const vim_loop_clock_T *clock UNUSED,
+			 vim_deadline_T a, vim_deadline_T b);
 void vim_loop_init(vim_loop_T *loop, const vim_loop_clock_T *clock,
 				 const vim_loop_wait_provider_T *provider);
 
