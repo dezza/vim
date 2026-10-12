@@ -331,7 +331,6 @@ typedef struct
     // NONE uses the suffix helper; otherwise the next prelude read is owned.
     normal_count_phase_T count_phase;
     normal_handler_phase_T handler_phase;
-    int			handler_suspended;
     long		zcount_n;
     pos_T		old_pos;
     int			ctrl_w;
@@ -460,7 +459,6 @@ vim_normal_discard_continuation(void)
     normal_input_cont.active = FALSE;
     normal_input_cont.count_phase = NORMAL_COUNT_NONE;
     normal_input_cont.handler_phase = NORMAL_HANDLER_NONE;
-    normal_input_cont.handler_suspended = FALSE;
     normal_input_cont.executing = FALSE;
     morechars_cont.phase = NORMAL_MORECHARS_NONE;
     (void)take_morechars_resume();
@@ -476,6 +474,25 @@ vim_normal_continuation_active(void)
     return !normal_input_cont.executing
 	    && (normal_input_cont.active
 		|| morechars_cont.phase != NORMAL_MORECHARS_NONE);
+}
+
+    int
+vim_normal_continuation_exists(void)
+{
+    return normal_input_cont.active;
+}
+
+    int
+vim_normal_continuation_owned_by(oparg_T *oap)
+{
+    return normal_input_cont.active && normal_input_cont.cap.oap == oap;
+}
+
+    int
+vim_normal_continuation_suspended_by(oparg_T *oap)
+{
+    return vim_normal_continuation_owned_by(oap)
+	&& !normal_input_cont.executing;
 }
 
 /*
@@ -587,6 +604,7 @@ normal_handler_getc(cmdarg_T *cap, normal_handler_phase_T phase)
     int c;
     int owner_here = !normal_input_cont.active || cap->resumed;
 
+    cap->input_suspended = FALSE;
     if (owner_here)
     {
 	(void)vim_input_take_yield_arm();
@@ -599,7 +617,7 @@ normal_handler_getc(cmdarg_T *cap, normal_handler_phase_T phase)
 	--no_mapping;
 	--allow_keys;
 	normal_input_cont.handler_phase = phase;
-	normal_input_cont.handler_suspended = TRUE;
+	cap->input_suspended = TRUE;
 	return NUL;
     }
     return c;
@@ -1328,6 +1346,7 @@ normal_cmd(
 	 * read. The oap still designates this driver's persistent storage. */
 	ca = normal_input_cont.cap;
 	normal_mouse_hold(&ca);
+	ca.input_suspended = FALSE;
 	need_flushbuf = normal_input_cont.need_flushbuf;
 	old_col = normal_input_cont.old_col;
 	save_did_cursorhold = normal_input_cont.save_did_cursorhold;
@@ -1356,7 +1375,6 @@ normal_cmd(
 	 * alone until the command completes, re-suspends, or the
 	 * dispatch declines. */
 	normal_input_cont.executing = TRUE;
-	normal_input_cont.handler_suspended = FALSE;
 	if (normal_input_cont.count_phase != NORMAL_COUNT_NONE)
 	{
 	    resume_count_phase = normal_input_cont.count_phase;
@@ -1755,13 +1773,12 @@ normal_suspended:
     // Call the command function found in the commands table.
 resume_handler:
     State = MODE_NORMAL;
-    if (!normal_input_cont.active || ca.resumed)
-	normal_input_cont.handler_suspended = FALSE;
+    ca.input_suspended = FALSE;
     insert_continuation_was_active = vim_insert_continuation_active();
     ca.arg = nv_cmds[idx].cmd_arg;
     (nv_cmds[idx].cmd_func)(&ca);
 
-    if (normal_input_cont.handler_suspended)
+    if (ca.input_suspended)
 	goto normal_suspended;
     else if (did_resume_input)
 	normal_input_cont.handler_phase = NORMAL_HANDLER_NONE;
@@ -1773,6 +1790,7 @@ resume_handler:
 	 * the driver resumes Insert directly until its completion. */
 	if (did_resume_input)
 	    vim_normal_discard_continuation();
+	vim_insert_pause(ca.oap);
 	normal_mouse_release(&ca);
 	return;
     }
@@ -1950,13 +1968,14 @@ normal_end:
 	    if (insert_yield_ok)
 	    {
 		vim_insert_allow_yield_once();
-		vim_insert_save_caller(0, restart_edit, ca.opcount, TRUE);
+		vim_insert_save_caller(oap, 0, restart_edit, ca.opcount, TRUE);
 	    }
 	    (void)edit(restart_edit, FALSE, 1L);
 	    if (insert_yield_ok && vim_insert_continuation_active())
 	    {
 		if (did_resume_input)
 		    vim_normal_discard_continuation();
+		vim_insert_pause(oap);
 		normal_mouse_release(&ca);
 		return;
 	    }
@@ -1989,6 +2008,7 @@ vim_normal_insert_exit_epilogue(oparg_T *oap, int edit_retval)
 	opcount = vim_insert_caller_opcount();
 	if (restart_VIsual_select == 2)
 	    restart_VIsual_select = 1;
+	vim_insert_finish_session(oap);
 	return;
     }
 
@@ -2053,11 +2073,17 @@ vim_normal_insert_exit_epilogue(oparg_T *oap, int edit_retval)
 	    vim_insert_allow_yield_once();
 	    vim_insert_mark_restart();
 	    (void)edit(restart_edit, FALSE, 1L);
+	    if (vim_insert_continuation_active())
+	    {
+		vim_insert_pause(oap);
+		return;
+	    }
 	}
     }
 
     if (restart_VIsual_select == 2)
 	restart_VIsual_select = 1;
+    vim_insert_finish_session(oap);
 }
 
 #ifdef FEAT_EVAL
@@ -3537,7 +3563,7 @@ nv_z_get_count(cmdarg_T *cap, int *nchar_arg)
 	++no_mapping;
 	++allow_keys;   // no mapping for nchar, but allow key codes
 	nchar = normal_handler_getc(cap, NORMAL_HANDLER_ZCOUNT);
-	if (normal_input_cont.handler_suspended)
+	if (cap->input_suspended)
 	{
 	    normal_input_cont.zcount_n = n;
 	    return FALSE;
@@ -3606,7 +3632,7 @@ nv_zg_zw(cmdarg_T *cap, int nchar)
 	++no_mapping;
 	++allow_keys;   // no mapping for nchar, but allow key codes
 	nchar = normal_handler_getc(cap, NORMAL_HANDLER_ZGRAN);
-	if (normal_input_cont.handler_suspended)
+	if (cap->input_suspended)
 	    return FAIL;
 	if (!visual_commit_check(cap))
 	{
@@ -5957,7 +5983,7 @@ nv_replace(cmdarg_T *cap)
     if (cap->nchar == Ctrl_V || cap->nchar == Ctrl_Q)
     {
 	had_ctrl_v = Ctrl_V;
-	cap->nchar = get_literal(FALSE, FALSE, FALSE);
+	cap->nchar = get_literal(FALSE, FALSE, FALSE, NULL);
 	// Literal input is blocking but still runs timer/channel callbacks.
 	// Recheck before choosing Visual versus plain replacement semantics.
 	if (!visual_commit_check(cap))
@@ -6253,7 +6279,7 @@ nv_vreplace(cmdarg_T *cap)
     {
 	if (cap->extra_char == Ctrl_V || cap->extra_char == Ctrl_Q)
 	    // get another character
-	    cap->extra_char = get_literal(FALSE, FALSE, FALSE);
+	    cap->extra_char = get_literal(FALSE, FALSE, FALSE, NULL);
 	if (cap->extra_char < ' ')
 	    // Prefix a control character with CTRL-V to avoid it being used as
 	    // a command.
@@ -7570,7 +7596,7 @@ nv_redo_or_register(cmdarg_T *cap)
 	++no_mapping;
 	++allow_keys;
 	reg = normal_handler_getc(cap, NORMAL_HANDLER_SELREG);
-	if (normal_input_cont.handler_suspended)
+	if (cap->input_suspended)
 	    return;
 	LANGMAP_ADJUST(reg, TRUE);
 	--no_mapping;
@@ -8227,7 +8253,7 @@ nv_edit(cmdarg_T *cap)
 	clearop(cap->oap);
 	if (cap->cmdchar == K_PS)
 	    // drop the pasted text
-	    bracketed_paste(PASTE_INSERT, TRUE, NULL, FALSE, FALSE);
+	    bracketed_paste(PASTE_INSERT, TRUE, NULL, FALSE, FALSE, NULL);
     }
     else if (cap->cmdchar == K_PS && VIsual_active)
     {
@@ -8329,7 +8355,7 @@ nv_edit(cmdarg_T *cap)
     }
     else if (cap->cmdchar == K_PS)
 	// drop the pasted text
-	bracketed_paste(PASTE_INSERT, TRUE, NULL, FALSE, FALSE);
+	bracketed_paste(PASTE_INSERT, TRUE, NULL, FALSE, FALSE, NULL);
 }
 
 /*
@@ -8371,14 +8397,17 @@ invoke_edit(
     if (insert_yield_ok)
     {
 	vim_insert_allow_yield_once();
-	vim_insert_save_caller(restart_edit_save, cap->cmdchar,
+	vim_insert_save_caller(cap->oap, restart_edit_save, cap->cmdchar,
 		cap->opcount, FALSE);
     }
     if (edit(cmd, startln, cap->count1))
 	cap->retval |= CA_COMMAND_BUSY;
 
-	if (insert_yield_ok && vim_insert_continuation_active())
+    if (insert_yield_ok && vim_insert_continuation_active())
 	return;
+
+    if (insert_yield_ok)
+	vim_insert_finish_session(cap->oap);
 
     if (restart_edit == 0)
 	restart_edit = restart_edit_save;

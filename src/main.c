@@ -1427,13 +1427,62 @@ vim_editor_driver_init(vim_editor_driver_T *driver, int cmdwin, int noexmode)
     static void
 vim_editor_cancel_continuation(vim_editor_driver_T *driver)
 {
+    int edit_retval = FALSE;
+    int insert_owned = vim_insert_continuation_suspended_by(&driver->oa);
+    int normal_owned = vim_normal_continuation_suspended_by(&driver->oa);
+    int orphaned_wait = vim_input_request_is_waiting(&vim_cur_input_request)
+	&& !vim_normal_continuation_exists()
+	&& !vim_insert_continuation_active();
+
+    if (!insert_owned && !normal_owned && !orphaned_wait)
+	return;
     driver->resuming = FALSE;
-    vim_input_abandon_suspended();
-    vim_normal_discard_continuation();
-    vim_insert_discard_continuation();
+    if (insert_owned)
+    {
+	/* Abandon an Insert owner through edit()'s ESC cleanup path, then
+	 * finish the Normal caller work transferred at its WAIT boundary. */
+	edit_retval = vim_insert_abort_continuation(&driver->oa);
+	vim_normal_insert_exit_epilogue(&driver->oa, edit_retval);
+	vim_insert_finish_session(&driver->oa);
+	if (normal_owned)
+	    vim_normal_discard_continuation();
+    }
+    else
+    {
+	if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    vim_input_abandon_suspended();
+	if (normal_owned)
+	    vim_normal_discard_continuation();
+    }
     clearop(&driver->oa);
     finish_op = FALSE;
     vim_exp_logf("EXP ABANDON");
+}
+
+/* Return WAIT only when this driver owns the continuation that set the
+ * process-global lower request. A nested synchronous driver must not
+ * adopt or clear another driver's WAIT.  A resumed Normal dispatch lets
+ * its caller validate a Normal re-suspension, so include_normal is FALSE
+ * only for its separate Insert handoff. */
+    static int
+vim_editor_wait_for_owned_continuation(vim_editor_driver_T *driver,
+	int include_normal)
+{
+    if (!vim_input_request_is_waiting(&vim_cur_input_request))
+	return FALSE;
+    if (vim_insert_continuation_suspended_by(&driver->oa)
+	    || (include_normal
+		&& vim_normal_continuation_suspended_by(&driver->oa)))
+    {
+	driver->wait_deadline = vim_cur_input_request.deadline;
+	(void)vim_normal_take_resume();
+	(void)vim_insert_take_resume();
+	return TRUE;
+    }
+    if (!vim_normal_continuation_exists()
+		&& !vim_insert_continuation_active())
+	vim_editor_cancel_continuation(driver);
+    return FALSE;
 }
 
     vim_editor_turn_result_T
@@ -1449,31 +1498,58 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 	 * suspension they inherit (error unwind, dropped resumption) so
 	 * a half-held logical request can never refuse all further
 	 * input. */
-	if (driver->resuming && vim_insert_continuation_active())
+	if (driver->resuming
+		&& vim_insert_resume_validate(&driver->oa))
 	{
 	    int edit_retval;
 
 	    // Insert owns its resumed turns until the edit() session completes.
 	    driver->resuming = FALSE;
-	    edit_retval = vim_insert_resume_turn();
-	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    edit_retval = vim_insert_resume_turn(&driver->oa);
+	    if (vim_insert_continuation_suspended_by(&driver->oa)
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
 	    {
 		driver->wait_deadline = vim_cur_input_request.deadline;
 		(void)vim_insert_take_resume();
 		return VIM_EDITOR_WAIT;
 	    }
+	    if (vim_insert_continuation_owned_by(&driver->oa))
+	    {
+		// The Insert owner returned without a matching WAIT.  Reap it
+		// through the same semantic cancellation path, not as a fresh
+		// Normal turn.
+		vim_editor_cancel_continuation(driver);
+		goto fresh_turn;
+	    }
 	    vim_normal_insert_exit_epilogue(&driver->oa, edit_retval);
-	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    if (vim_insert_continuation_suspended_by(&driver->oa)
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
 	    {
 		driver->wait_deadline = vim_cur_input_request.deadline;
 		(void)vim_normal_take_resume();
 		(void)vim_insert_take_resume();
 		return VIM_EDITOR_WAIT;
 	    }
+	    vim_insert_finish_session(&driver->oa);
 	    (void)vim_normal_take_resume();
 	    (void)vim_insert_take_resume();
 	    return VIM_EDITOR_CONTINUE;
 	}
+	if (driver->resuming
+		&& vim_insert_continuation_suspended_by(&driver->oa))
+	{
+	    // The owned Insert record no longer has its lower WAIT.
+	    vim_editor_cancel_continuation(driver);
+	}
+	else if (driver->resuming
+		&& vim_insert_continuation_owned_by(&driver->oa))
+	    driver->resuming = FALSE;
+	if (driver->resuming
+		&& !vim_normal_resume_validate(&driver->oa)
+		&& (vim_normal_continuation_exists()
+		    || vim_insert_continuation_active()))
+	    // A nested driver must not reap another driver's live continuation.
+	    driver->resuming = FALSE;
 	if (driver->resuming)
 	{
 	    if (vim_normal_resume_validate(&driver->oa))
@@ -1496,6 +1572,12 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		skip_term_loop = FALSE;
 #endif
 		normal_cmd(&driver->oa, TRUE);
+		/* Resumed Normal dispatch may hand ownership to a newly
+		 * suspended plain Insert session.  The Normal record is
+		 * deliberately released by normal_cmd(); do not interpret its
+		 * new lower WAIT as a failed Normal resume and cancel Insert. */
+		if (vim_editor_wait_for_owned_continuation(driver, FALSE))
+		    return VIM_EDITOR_WAIT;
 		if (vim_input_request_is_waiting(&vim_cur_input_request)
 			&& vim_normal_resume_validate(&driver->oa))
 		{
@@ -1505,8 +1587,7 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		    (void)vim_insert_take_resume();
 		    return VIM_EDITOR_WAIT;
 		}
-		else if (vim_normal_continuation_active()
-			|| vim_input_request_is_waiting(&vim_cur_input_request))
+		else if (vim_normal_continuation_owned_by(&driver->oa))
 		{
 		    /* Resumed dispatch declined a dead committed
 		     * dependency (or aborted its read): the record
@@ -1517,6 +1598,12 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		     * failure, so remaining input runs fresh. */
 		    vim_editor_cancel_continuation(driver);
 		}
+		else if (vim_normal_continuation_exists()
+			|| vim_insert_continuation_active())
+		    // This turn does not own the still-live continuation.
+		    return VIM_EDITOR_CONTINUE;
+		else if (vim_input_request_is_waiting(&vim_cur_input_request))
+		    vim_editor_cancel_continuation(driver);
 		else
 		{
 		    (void)vim_normal_take_resume();
@@ -1529,11 +1616,16 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		vim_editor_cancel_continuation(driver);
 	    }
 	}
-	else if (vim_input_request_is_waiting(&vim_cur_input_request)
-			|| vim_normal_continuation_active()
-			|| vim_insert_continuation_active())
+	else if (vim_normal_continuation_suspended_by(&driver->oa)
+		|| vim_insert_continuation_suspended_by(&driver->oa)
+		|| (vim_input_request_is_waiting(&vim_cur_input_request)
+		    && !vim_normal_continuation_exists()
+		    && !vim_insert_continuation_active()))
+	{
 	    vim_editor_cancel_continuation(driver);
+	}
 
+fresh_turn:
 	if (stuff_empty())
 	{
 	    did_check_timestamps = FALSE;
@@ -1786,14 +1878,8 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		// cursor and the screen needs to be redrawn.
 		if (terminal_loop(TRUE) == OK)
 		    normal_cmd(&driver->oa, TRUE);
-		if (vim_input_request_is_waiting(&vim_cur_input_request))
-		{
-		    driver->wait_deadline =
-			    vim_cur_input_request.deadline;
-		    (void)vim_normal_take_resume();
-		    (void)vim_insert_take_resume();
+		if (vim_editor_wait_for_owned_continuation(driver, TRUE))
 		    return VIM_EDITOR_WAIT;
-		}
 	    }
 	    else
 #endif
@@ -1802,14 +1888,8 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		skip_term_loop = FALSE;
 #endif
 		normal_cmd(&driver->oa, TRUE);
-		if (vim_input_request_is_waiting(&vim_cur_input_request))
-		{
-		    driver->wait_deadline =
-			    vim_cur_input_request.deadline;
-		    (void)vim_normal_take_resume();
-		    (void)vim_insert_take_resume();
+		if (vim_editor_wait_for_owned_continuation(driver, TRUE))
 		    return VIM_EDITOR_WAIT;
-		}
 	    }
 	}
     (void)vim_normal_take_resume();

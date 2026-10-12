@@ -258,6 +258,115 @@ func Test_normal_yield_mapping_complete()
   call delete('.Xexp_map2_in.txt.swp')
 endfunc
 
+" A timed-out short <Nop> mapping ends its finite sub-wait. The same
+" resumed count must return to the outer driver for an INFINITE wait,
+" rather than spin in repeated zero-time probes with the old deadline.
+func Test_normal_yield_mapping_empty_rhs_next_wait()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_map_nop.log'
+  let mapstate = 'Xexp_map_nop_mapstate.txt'
+  call delete(log)
+  call delete(mapstate)
+  call writefile(['aaa', 'bbb'], 'Xexp_map_nop_in.txt')
+  call writefile(['set timeout timeoutlen=200',
+        \ 'nnoremap x <Nop>', 'nnoremap xb j',
+        \ "call writefile([string(&timeout), string(&timeoutlen), string(maparg('x', 'n', 0, 1)), string(maparg('xb', 'n', 0, 1))], '" .. mapstate .. "')"],
+        \ 'Xexp_map_nop.vim')
+  call delete('Xexp_map_nop_pos.txt')
+  call delete('.Xexp_map_nop_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n -S Xexp_map_nop.vim Xexp_map_nop_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+  call WaitForAssert({-> assert_true(filereadable(mapstate))})
+  let maps = readfile(mapstate)
+  call assert_equal('1', maps[0])
+  call assert_equal('200', maps[1])
+  call assert_match("'rhs': '<Nop>'", maps[2])
+  call assert_match("'nowait': 0", maps[2])
+  call assert_match("'lhs': 'xb'", maps[3])
+
+  call term_sendkeys(buf, '1x')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+  call assert_equal('EXP WAIT deadline=2', readfile(log)[0])
+
+  " Expiry selects the short empty RHS. That completed mapping clears
+  " its sub-wait deadline, so the count's next key suspends indefinitely.
+  call WaitForAssert({-> assert_equal(2,
+        \ len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))})
+  call assert_equal(['EXP WAIT deadline=2', 'EXP WAIT deadline=1'],
+        \ filter(readfile(log), 'v:val =~# "^EXP WAIT"'))
+
+  call term_sendkeys(buf, 'j')
+  call WaitForAssert({-> assert_equal(1,
+        \ len(filter(readfile(log), 'v:val =~# "^EXP EXEC"')))})
+  call term_sendkeys(buf, ":call writefile([string(line('.'))], 'Xexp_map_nop_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_map_nop_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['2'], readfile('Xexp_map_nop_pos.txt'))
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP ABANDON"'))
+
+  only!
+  call delete(log)
+  call delete(mapstate)
+  call delete('Xexp_map_nop_in.txt')
+  call delete('Xexp_map_nop.vim')
+  call delete('Xexp_map_nop_pos.txt')
+  call delete('.Xexp_map_nop_in.txt.swp')
+endfunc
+
+" Expression mappings with an empty result also consume their prefix and
+" must retire the same finite mapping deadline.
+func Test_normal_yield_mapping_empty_expr_next_wait()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_map_expr.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb'], 'Xexp_map_expr_in.txt')
+  call writefile(['set timeout timeoutlen=200',
+        \ 'func EmptyExprMap()',
+        \ "  return ''",
+        \ 'endfunc',
+        \ 'nnoremap <expr> x EmptyExprMap()',
+        \ 'nnoremap xb j'], 'Xexp_map_expr.vim')
+  call delete('Xexp_map_expr_pos.txt')
+  call delete('.Xexp_map_expr_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n -S Xexp_map_expr.vim Xexp_map_expr_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, '1x')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 2)})
+  call assert_equal(['EXP WAIT deadline=2', 'EXP WAIT deadline=1'],
+        \ filter(readfile(log), 'v:val =~# "^EXP WAIT"'))
+
+  call term_sendkeys(buf, 'j')
+  call WaitForAssert({-> assert_equal(1,
+        \ len(filter(readfile(log), 'v:val =~# "^EXP EXEC"')))})
+  call term_sendkeys(buf, ":call writefile([string(line('.'))], 'Xexp_map_expr_pos.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_map_expr_pos.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['2'], readfile('Xexp_map_expr_pos.txt'))
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP ABANDON"'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_map_expr_in.txt')
+  call delete('Xexp_map_expr.vim')
+  call delete('Xexp_map_expr_pos.txt')
+  call delete('.Xexp_map_expr_in.txt.swp')
+endfunc
+
 " A handler-level wait suspends past dispatch: "zu" parks in the spell
 " granularity read with WAIT, ESC aborts it, and the editor stays usable.
 func Test_normal_yield_zgranularity()
@@ -299,6 +408,61 @@ func Test_normal_yield_zgranularity()
   call delete('Xexp_zgran_in.txt')
   call delete('Xexp_zgran_pos.txt')
   call delete('.Xexp_zgran_in.txt.swp')
+endfunc
+
+" A nested synchronous Normal command must not inherit the suspended
+" handler's WAIT return status. Its deletion is observable before the
+" outer CTRL-G-style handler receives its next key.
+func Test_normal_yield_nested_normal_during_handler_wait()
+  CheckRunVimInTerminal
+  CheckFeature spell
+
+  let log = getcwd() .. '/Xexp_nested_handler.log'
+  let cb = getcwd() .. '/Xexp_nested_handler.cb'
+  let trace = getcwd() .. '/Xexp_nested_handler.trace'
+  call delete(log)
+  call delete(cb)
+  call delete(trace)
+  call writefile(['abcdef', 'second'], 'Xexp_nested_handler_in.txt')
+  call delete('Xexp_nested_handler_out.txt')
+  call delete('.Xexp_nested_handler_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_nested_handler_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('abcdef', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, s:GateWaitKeys(log, cb,
+        \ "call writefile(['before'], '" .. trace .. "') | execute('normal! dl') | call writefile(['after', getline(1)], '" .. trace .. "', 'a')"))
+  call term_sendkeys(buf, 'zu')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+  call WaitForAssert({-> assert_true(filereadable(cb))})
+  call assert_equal(['before', 'after', 'bcdef'], readfile(trace))
+  call assert_equal(['CB'], readfile(cb))
+  call assert_equal('bcdef', term_getline(buf, 1))
+  call assert_equal(1, len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))
+
+  " Finish the outer granularity read and prove nested and outer dispatches
+  " each completed without ABANDON or a stolen suspension flag.
+  call term_sendkeys(buf, 'z')
+  call WaitForAssert({-> assert_equal(1,
+        \ len(filter(readfile(log), 'v:val =~# "^EXP EXEC"')))})
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP ABANDON"'))
+  call term_sendkeys(buf, 'j')
+  call term_sendkeys(buf, ":w! Xexp_nested_handler_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_nested_handler_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['bcdef', 'second'], readfile('Xexp_nested_handler_out.txt'))
+
+  only!
+  call delete(log)
+  call delete(cb)
+  call delete(trace)
+  call delete('Xexp_nested_handler_in.txt')
+  call delete('Xexp_nested_handler_out.txt')
+  call delete('.Xexp_nested_handler_in.txt.swp')
 endfunc
 
 " Multi-digit z-counts accumulate across the yield: "z12" suspends with

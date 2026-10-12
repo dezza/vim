@@ -7,6 +7,17 @@
 
 source util/term_util.vim
 
+func s:InsertGateWaitCountKeys(log, cb, wait_count, mut)
+  return ":let g:InsertGate = {t -> filereadable('" .. a:cb .. "') ? 0 : ("
+        \ .. "filereadable('" .. a:log .. "') && ("
+        \ .. "len(filter(readfile('" .. a:log .. "'), 'v:val =~# \"EXP WAIT\"')) >= " .. a:wait_count
+        \ .. " && len(filter(readfile('" .. a:log .. "'), 'v:val =~# \"EXP WAIT\"'))"
+        \ .. " > len(filter(readfile('" .. a:log .. "'), 'v:val =~# \"EXP RESUME\"')))"
+        \ .. " ? execute(\"" .. a:mut .. " | call writefile(['CB'], '" .. a:cb .. "')\")"
+        \ .. " : timer_start(100, g:InsertGate))}"
+        \ .. " | call timer_start(100, g:InsertGate)\<CR>"
+endfunc
+
 func Test_insert_yield_two_turn()
   CheckRunVimInTerminal
 
@@ -996,4 +1007,264 @@ func Test_insert_yield_second_paste_starts_fresh()
   call delete('Xexp_ins_bp2_in.txt')
   call delete('Xexp_ins_bp2_out.txt')
   call delete('.Xexp_ins_bp2_in.txt.swp')
+endfunc
+
+" A resumed Normal prefix may enter a new Insert owner.  Its first Insert
+" WAIT must be handed to the driver, not cancelled as a failed Normal resume.
+func Test_insert_yield_resumed_gI_handoff()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_gI.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_gI_in.txt')
+  call delete('Xexp_gI_out.txt')
+  call delete('.Xexp_gI_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_gI_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, 'g')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+  call term_sendkeys(buf, 'I')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call term_sendkeys(buf, 'x')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+  call WaitForAssert({-> assert_match('xaaa', term_getline(buf, 1))})
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP ABANDON"'))
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+  call term_sendkeys(buf, ":w! Xexp_gI_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_gI_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['xaaa'], readfile('Xexp_gI_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_gI_in.txt')
+  call delete('Xexp_gI_out.txt')
+  call delete('.Xexp_gI_in.txt.swp')
+endfunc
+
+" A count can suspend before command dispatch and then enter counted Insert.
+func Test_insert_yield_resumed_count_i_handoff()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_count_i.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_count_i_in.txt')
+  call delete('Xexp_count_i_out.txt')
+  call delete('.Xexp_count_i_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_count_i_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, '2')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call term_sendkeys(buf, 'x')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+  call WaitForAssert({-> assert_match('xaaa', term_getline(buf, 1))})
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP ABANDON"'))
+
+  " Counted Insert repeats the accepted edit and stays with its new owner.
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 4)})
+  call WaitForAssert({-> assert_match('xxaaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  call term_sendkeys(buf, ":w! Xexp_count_i_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_count_i_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['xxaaa'], readfile('Xexp_count_i_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_count_i_in.txt')
+  call delete('Xexp_count_i_out.txt')
+  call delete('.Xexp_count_i_in.txt.swp')
+endfunc
+
+" Nested synchronous Insert helpers must not consume or rewrite the
+" suspended outer helper's identity, and successful reads must not be
+" mistaken for the outer owner's WAIT.
+func Test_insert_yield_nested_helpers_keep_outer_owner()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_nested_ins.log'
+  let cb = getcwd() .. '/Xexp_nested_ins.cb'
+  call delete(log)
+  call delete(cb)
+  call writefile(['aaa'], 'Xexp_nested_ins_in.txt')
+  call delete('Xexp_nested_ins_out.txt')
+  call delete('.Xexp_nested_ins_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_nested_ins_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  let nested = "execute 'normal! i' .. nr2char(7) .. 'ux' .. nr2char(27)"
+        \ .. " .. 'i' .. nr2char(22) .. '065' .. nr2char(27)"
+        \ .. " .. 'i' .. nr2char(11) .. 'ae' .. nr2char(27)"
+  call term_sendkeys(buf, s:InsertGateWaitCountKeys(log, cb, 2, nested))
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+  call term_sendkeys(buf, nr2char(28))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call WaitForAssert({-> assert_true(filereadable(cb))})
+  call assert_equal('æAxaaa', term_getline(buf, 1))
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP ABANDON"'))
+
+  " The resumed outer CTRL-\\ still owns its suffix: CTRL-N exits Insert
+  " exactly once. A lost helper id would consume it as an ordinary key.
+  call term_sendkeys(buf, nr2char(14))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+  call assert_equal(2, len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))
+  call term_sendkeys(buf, ":w! Xexp_nested_ins_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_nested_ins_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['æAxaaa'], readfile('Xexp_nested_ins_out.txt'))
+
+  only!
+  call delete(log)
+  call delete(cb)
+  call delete('Xexp_nested_ins_in.txt')
+  call delete('Xexp_nested_ins_out.txt')
+  call delete('.Xexp_nested_ins_in.txt.swp')
+endfunc
+
+" Dropping the outer WAIT must close both Insert and Replace sessions through
+" their ordinary ESC cleanup (InsertLeave, replace-stack flush, then Normal
+" processing of the key that woke the outer wait).
+func Test_insert_yield_dropped_resume_exit_cleanup()
+  CheckRunVimInTerminal
+
+  for mode in ['i', 'R']
+    let stem = 'Xexp_drop_' .. (mode ==# 'i' ? 'ins' : 'rep')
+    let log = getcwd() .. '/' .. stem .. '.log'
+    let leaves = stem .. '_leaves.txt'
+    let script = stem .. '.vim'
+    let out = stem .. '_out.txt'
+    call delete(log)
+    call delete(leaves)
+    call delete(out)
+    call delete('.' .. stem .. '.txt.swp')
+    call writefile(['aaa'], stem .. '.txt')
+    call writefile(["autocmd InsertLeave * call writefile(['leave'], '" .. leaves .. "', 'a')"], script)
+
+    let buf = RunVimInTerminal('-n -S ' .. script .. ' ' .. stem .. '.txt',
+          \ #{rows: 10,
+          \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+          \          VIM_EXP_DROP_RESUME: '1',
+          \          VIM_EXP_LOG: log}})
+    call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+    call term_sendkeys(buf, mode)
+    call WaitForAssert({-> assert_true(filereadable(log)
+          \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+
+    " This key wakes the outer wait; DROP_RESUME makes the next fresh turn
+    " cancel the abandoned edit before the preserved key is read in Normal.
+    call term_sendkeys(buf, 'x')
+    call WaitForAssert({-> assert_equal(1,
+          \ len(filter(readfile(log), 'v:val =~# "^EXP ABANDON"')))})
+    call WaitForAssert({-> assert_true(filereadable(leaves))})
+    call assert_equal(['leave'], readfile(leaves))
+    call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP INSERT EXEC"'))
+
+    call term_sendkeys(buf, ":w! " .. out .. "\<CR>")
+    call WaitForAssert({-> assert_true(filereadable(out))})
+    call StopVimInTerminal(buf)
+    call assert_equal(['aa'], readfile(out))
+
+    only!
+    call delete(log)
+    call delete(leaves)
+    call delete(stem .. '.txt')
+    call delete(script)
+    call delete(out)
+    call delete('.' .. stem .. '.txt.swp')
+  endfor
+endfunc
+
+" A nested command-window driver is foreign work while the outer Insert
+" record is executing. It must not mistake that live record for a stale
+" suspended owner and discard it.
+func Test_insert_yield_expression_cedit_nested_driver()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_cedit.log'
+  let entered = 'Xexp_ins_cedit_entered.txt'
+  call delete(log)
+  call delete(entered)
+  call writefile(['aaa'], 'Xexp_ins_cedit_in.txt')
+  call delete('Xexp_ins_cedit_out.txt')
+  call delete('.Xexp_ins_cedit_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_cedit_in.txt',
+        \ #{rows: 12,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, ":call execute('set cedit=' .. nr2char(6))\<CR>")
+  call term_sendkeys(buf, ":autocmd CmdwinEnter * call writefile(['entered'], '" .. entered .. "')\<CR>")
+
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
+  call term_sendkeys(buf, "\<C-R>=")
+  call TermWait(buf, 200)
+  call term_sendkeys(buf, "\<C-F>")
+  " The first command-window invocation emits Vim's one-time notice and
+  " stops at hit-return before CmdwinEnter.
+  call term_sendkeys(buf, "\<CR>")
+  call WaitForAssert({-> assert_true(filereadable(entered),
+        \ string(map(range(1, 12), {_, row -> term_getline(buf, row)})))})
+  call term_sendkeys(buf, 'inr2char(88)' .. "\<Esc>\<CR>")
+
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call WaitForAssert({-> assert_match('Xaaa', term_getline(buf, 1))})
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP ABANDON"'))
+
+  call term_sendkeys(buf, 'y')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+  call WaitForAssert({-> assert_match('Xyaaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  call term_sendkeys(buf, ":w! Xexp_ins_cedit_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_cedit_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['Xyaaa'], readfile('Xexp_ins_cedit_out.txt'))
+
+  only!
+  call delete(log)
+  call delete(entered)
+  call delete('Xexp_ins_cedit_in.txt')
+  call delete('Xexp_ins_cedit_out.txt')
+  call delete('.Xexp_ins_cedit_in.txt.swp')
 endfunc

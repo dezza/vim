@@ -58,6 +58,9 @@ typedef struct
 {
     edit_cont_phase_T	phase;
     edit_helper_T	helper;
+    oparg_T		*owner_oap;
+    int			executing;
+    int			cancel;
     int			yield_ok;	// session may yield (entry grant)
     int			reg_literally;	// CTRLR2 only: first key
     int			reg_vis_active;	// CTRLR/CTRLR2: VIsual snapshot
@@ -153,6 +156,7 @@ insert_take_allow_once(void)
 vim_insert_mark_restart(void)
 {
     edit_cont.caller_restart = TRUE;
+    edit_cont.executing = TRUE;
 }
 
     int
@@ -180,9 +184,15 @@ vim_insert_caller_is_restart(void)
 }
 
     void
-vim_insert_save_caller(int restart_save, int cmdchar, long opcount,
-								int is_restart)
+vim_insert_save_caller(
+	oparg_T *owner_oap,
+	int restart_save,
+	int cmdchar,
+	long opcount,
+	int is_restart)
 {
+    edit_cont.owner_oap = owner_oap;
+    edit_cont.executing = TRUE;
     edit_cont.caller_restart_save = restart_save;
     edit_cont.caller_cmdchar = cmdchar;
     edit_cont.caller_opcount = opcount;
@@ -208,13 +218,18 @@ vim_insert_take_resume(void)
 vim_insert_discard_continuation(void)
 {
     edit_cont.phase = EDIT_CONT_NONE;
+    edit_cont.helper = EDIT_HELPER_NONE;
+    edit_cont.executing = FALSE;
+    edit_cont.cancel = FALSE;
     (void)vim_insert_take_resume();
 }
 
     static void
-insert_helper_completed(void)
+insert_helper_completed(int resumed)
 {
-    if (edit_cont.phase != EDIT_CONT_NONE)
+    /* A successful nested edit may run while another edit owns the
+     * continuation.  Only the matching resumed invocation consumes it. */
+    if (resumed && edit_cont.phase != EDIT_CONT_NONE)
 	edit_cont.helper = EDIT_HELPER_NONE;
 }
 
@@ -224,17 +239,92 @@ vim_insert_continuation_active(void)
     return edit_cont.phase != EDIT_CONT_NONE;
 }
 
+    int
+vim_insert_continuation_owned_by(oparg_T *owner_oap)
+{
+    return edit_cont.phase != EDIT_CONT_NONE
+	&& edit_cont.owner_oap == owner_oap;
+}
+
+    int
+vim_insert_continuation_suspended_by(oparg_T *owner_oap)
+{
+    return vim_insert_continuation_owned_by(owner_oap)
+	&& !edit_cont.executing;
+}
+
+    void
+vim_insert_pause(oparg_T *owner_oap)
+{
+    if (vim_insert_continuation_owned_by(owner_oap))
+	edit_cont.executing = FALSE;
+}
+
+    int
+vim_insert_resume_validate(oparg_T *owner_oap)
+{
+    return vim_insert_continuation_suspended_by(owner_oap)
+	&& vim_input_request_is_waiting(&vim_cur_input_request);
+}
+
+    void
+vim_insert_finish_session(oparg_T *owner_oap)
+{
+    if (edit_cont.phase == EDIT_CONT_NONE
+	    && edit_cont.owner_oap == owner_oap)
+	{
+	edit_cont.owner_oap = NULL;
+	edit_cont.executing = FALSE;
+	edit_cont.cancel = FALSE;
+	edit_cont.helper = EDIT_HELPER_NONE;
+	}
+}
+
 /*
  * Driver resume entry for a suspended main Insert wait: re-enter edit()
  * with the saved session; edit() itself detects the armed resume, skips
  * entry setup and rejoins at the recorded read.  Returns the edit()
  * result (meaningful only when the input request is no longer waiting).
  */
-    int
-vim_insert_resume_turn(void)
+int
+vim_insert_resume_turn(oparg_T *owner_oap)
 {
+    int retval;
+
+    if (!vim_insert_resume_validate(owner_oap))
+	return FALSE;
+    edit_cont.executing = TRUE;
     vim_insert_arm_resume();
-    return edit(edit_cont.cmdchar, FALSE, edit_cont.count);
+    retval = edit(edit_cont.cmdchar, FALSE, edit_cont.count);
+    if (edit_cont.phase != EDIT_CONT_NONE)
+	edit_cont.executing = FALSE;
+    return retval;
+}
+
+/*
+ * Abandon an Insert owner through the normal ESC cleanup path.  Dropping
+ * its lower request first makes the synthetic exit non-yielding; count is
+ * clamped to one so cancellation never repeats an Insert command.
+ */
+    int
+vim_insert_abort_continuation(oparg_T *owner_oap)
+{
+    int retval;
+
+    if (!vim_insert_continuation_suspended_by(owner_oap))
+	return FALSE;
+    vim_input_abandon_suspended();
+    edit_cont.cancel = TRUE;
+    edit_cont.count = 1;
+    edit_cont.executing = TRUE;
+    vim_insert_arm_resume();
+    retval = edit(edit_cont.cmdchar, FALSE, 1L);
+    (void)vim_insert_take_resume();
+    (void)vim_input_take_resume();
+    (void)vim_input_take_yield_arm();
+    edit_cont.cancel = FALSE;
+    edit_cont.executing = FALSE;
+    return retval;
 }
 
 
@@ -282,7 +372,7 @@ static void ins_drop(void);
 #endif
 static int  ins_tab(void);
 #ifdef FEAT_DIGRAPHS
-static int  ins_digraph(int resumed, int yield_ok);
+static int  ins_digraph(int resumed, int yield_ok, int *suspended);
 #endif
 static int  ins_ctrl_ey(int tc);
 #if defined(FEAT_EVAL)
@@ -387,6 +477,7 @@ edit(
 #endif
     int		ins_just_started = TRUE;
     int		did_resume_insert = FALSE;
+    int		helper_suspended = FALSE;
     // This session may yield only with an entry grant (plain Insert /
     // restart tail).  Operator/visual entries keep legacy blocking
     // reads; the one-shot is consumed here so a stale grant can never
@@ -420,6 +511,16 @@ edit(
 #endif
 	did_resume_insert = TRUE;
 	vim_input_arm_resume();
+	if (edit_cont.cancel)
+	{
+	    /* The driver dropped this suspended session.  Complete the same
+	     * Insert exit path as ESC, but do not replay a counted insertion or
+	     * yield again. */
+	    session_yield_ok = FALSE;
+	    count = 1;
+	    c = ESC;
+	    goto doESCkey;
+	}
 	/* The first key is implied by the helper id (read destinations
 	 * are never persisted); rejoin at the recorded read. */
 	if (edit_cont.helper == EDIT_HELPER_CTRLBSL)
@@ -1146,7 +1247,7 @@ resume_insert_ctrlbsl:
 	    }
 	    --no_mapping;
 	    --allow_keys;
-	    insert_helper_completed();
+	    insert_helper_completed(did_resume_insert);
 	    if (c != Ctrl_N && c != Ctrl_G && c != Ctrl_O)
 	    {
 		// it's something else
@@ -1195,7 +1296,7 @@ resume_insert_ctrlbsl:
 		}
 		return FALSE;
 	    }
-	    insert_helper_completed();
+	    insert_helper_completed(did_resume_insert);
 	    c = Ctrl_V;	// pretend CTRL-V is last typed character
 	    continue;
 	}
@@ -1316,9 +1417,11 @@ doESCkey:
 		 * only its own). */
 		if (did_resume_insert)
 		{
-		    vim_exp_logf("EXP INSERT EXEC cmd=%d c=%d",
-							cmdchar, c);
+		    if (!edit_cont.cancel)
+			vim_exp_logf("EXP INSERT EXEC cmd=%d c=%d",
+							    cmdchar, c);
 		    edit_cont.phase = EDIT_CONT_NONE;
+		    edit_cont.helper = EDIT_HELPER_NONE;
 		}
 		return (c == Ctrl_O);
 	    }
@@ -1409,7 +1512,7 @@ resume_insert_ctrlr:
 		}
 		return FALSE;
 	    }
-	    insert_helper_completed();
+	    insert_helper_completed(did_resume_insert);
 	    auto_format(FALSE, TRUE);
 	    inserted_space = FALSE;
 	    break;
@@ -1417,7 +1520,8 @@ resume_insert_ctrlr:
 	case Ctrl_G:	// commands starting with CTRL-G
 	resume_insert_ctrlg:
 	    if (ins_ctrl_g(session_yield_ok,
-			edit_cont.helper == EDIT_HELPER_CTRLG))
+			did_resume_insert
+			    && edit_cont.helper == EDIT_HELPER_CTRLG))
 	    {
 		/* Suspend inside the helper (which unwound its own
 		 * temporaries): persist the main frame with the helper id
@@ -1436,7 +1540,7 @@ resume_insert_ctrlr:
 		}
 		return FALSE;
 	    }
-	    insert_helper_completed();
+	    insert_helper_completed(did_resume_insert);
 	    break;
 
 	case Ctrl_HAT:	// switch input mode and/or langmap
@@ -1557,9 +1661,10 @@ resume_insert_ctrlr:
 
 	case K_PS:
 resume_insert_paste:
+	    helper_suspended = FALSE;
 	    bracketed_paste(PASTE_INSERT, FALSE, NULL, did_resume_insert,
-			    session_yield_ok);
-	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+			    session_yield_ok, &helper_suspended);
+	    if (helper_suspended)
 	    {
 		/* Suspend inside the paste island (which unwound its own
 		 * temporaries and recorded its parser state): persist the
@@ -1577,7 +1682,7 @@ resume_insert_paste:
 		}
 		return FALSE;
 	    }
-	    insert_helper_completed();
+	    insert_helper_completed(did_resume_insert);
 	    if (cmdchar == K_PS)
 		// invoked from normal mode, bail out
 		goto doESCkey;
@@ -1825,6 +1930,7 @@ resume_insert_paste:
 	    inserted_space = FALSE;
 	    break;
 
+#ifdef FEAT_DIGRAPHS
 	case Ctrl_K:	    // digraph or keyword completion
 	    if (ctrl_x_mode_dictionary())
 	    {
@@ -1832,10 +1938,10 @@ resume_insert_paste:
 		    goto docomplete;
 		break;
 	    }
-#ifdef FEAT_DIGRAPHS
 	resume_insert_digraph:
-	    c = ins_digraph(did_resume_insert, session_yield_ok);
-	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	c = ins_digraph(did_resume_insert, session_yield_ok,
+			&helper_suspended);
+	if (helper_suspended)
 	    {
 		/* Suspend inside the helper (which unwound its own
 		 * temporaries and recorded its read site): persist the main
@@ -1853,7 +1959,7 @@ resume_insert_paste:
 		}
 		return FALSE;
 	    }
-	    insert_helper_completed();
+	    insert_helper_completed(did_resume_insert);
 	    if (c == NUL)
 		break;
 #endif
@@ -2226,8 +2332,11 @@ ins_ctrl_v(int resumed, int yield_ok)
 
     // Do not change any modifyOtherKeys ESC sequence to a normal key for
     // CTRL-SHIFT-V.
-    c = get_literal(mod_mask & MOD_MASK_SHIFT, resumed, yield_ok);
-    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	int suspended = FALSE;
+
+    c = get_literal(mod_mask & MOD_MASK_SHIFT, resumed, yield_ok,
+		    &suspended);
+    if (suspended)
 	return TRUE;
     if (did_putchar)
 	// when the line fits in 'columns' the '^' is at the start of the next
@@ -2531,7 +2640,7 @@ del_char_after_col(int limit_col UNUSED)
  * cmdline and Normal callers use a blocking read.
  */
     int
-get_literal(int noReduceKeys, int resumed, int yield_ok)
+get_literal(int noReduceKeys, int resumed, int yield_ok, int *suspended)
 {
     int		cc;
     int		nc;
@@ -2541,6 +2650,8 @@ get_literal(int noReduceKeys, int resumed, int yield_ok)
     int		unicode = 0;
     int		may_yield_here;
 
+    if (suspended != NULL)
+	*suspended = FALSE;
     if (got_int)
 	return Ctrl_C;
 
@@ -2618,6 +2729,8 @@ get_literal(int noReduceKeys, int resumed, int yield_ok)
 		    edit_cont.lit_unicode = unicode;
 		    edit_cont.lit_noReduce = noReduceKeys;
 		}
+		if (suspended != NULL)
+		    *suspended = TRUE;
 		return NUL;
 	    }
 	}
@@ -5289,7 +5402,7 @@ ins_bs(
  */
     int
 bracketed_paste(paste_mode_T mode, int drop, garray_T *gap, int resumed,
-							int yield_ok)
+					int yield_ok, int *suspended)
 {
     int		c;
     char_u	buf[NUMBUFLEN + MB_MAXBYTES];
@@ -5303,6 +5416,8 @@ bracketed_paste(paste_mode_T mode, int drop, garray_T *gap, int resumed,
     int		may_yield_here = !drop && gap == NULL && mode == PASTE_INSERT
 				&& (State & MODE_INSERT) != 0 && yield_ok;
 
+    if (suspended != NULL)
+	*suspended = FALSE;
     if (resumed && edit_cont.helper == EDIT_HELPER_PASTE)
     {
 	/* Re-capture this slice's incoming option values.  They may have
@@ -5382,6 +5497,8 @@ bracketed_paste(paste_mode_T mode, int drop, garray_T *gap, int resumed,
 			    mch_memmove(edit_cont.paste_buf, buf, (size_t)idx);
 			edit_cont.paste_idx = idx;
 		    }
+		    if (suspended != NULL)
+			*suspended = TRUE;
 		    return -1;
 		}
 	    }
@@ -6153,12 +6270,14 @@ ins_eol(int c)
  * remains (including a suspended read, which the caller detects).
  */
     static int
-ins_digraph(int resumed, int yield_ok)
+ins_digraph(int resumed, int yield_ok, int *suspended)
 {
     int	    c;
     int	    cc;
     int	    did_putchar = FALSE;
 
+    if (suspended != NULL)
+	*suspended = FALSE;
     if (resumed && (edit_cont.helper == EDIT_HELPER_DIGRAPH
 		    || edit_cont.helper == EDIT_HELPER_DIGRAPH2))
     {
@@ -6213,6 +6332,8 @@ ins_digraph(int resumed, int yield_ok)
 		    edit_cont.dig_c = 0;
 		    edit_cont.dig_did_putchar = did_putchar;
 		}
+		if (suspended != NULL)
+		    *suspended = TRUE;
 		return NUL;
 	    }
 	}
@@ -6275,6 +6396,8 @@ ins_digraph(int resumed, int yield_ok)
 		edit_cont.dig_c = c;
 		edit_cont.dig_did_putchar = did_putchar;
 	    }
+	    if (suspended != NULL)
+		*suspended = TRUE;
 	    return NUL;
 	}
     }

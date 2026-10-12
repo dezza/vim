@@ -4363,7 +4363,7 @@ plain_vgetc(void)
 	int outer_armed = vim_input_take_yield_arm();
 	// Only handle the first pasted character.  Drop the rest, since we
 	// don't know what to do with it.
-	c = bracketed_paste(PASTE_ONE_CHAR, FALSE, NULL, FALSE, FALSE);
+	c = bracketed_paste(PASTE_ONE_CHAR, FALSE, NULL, FALSE, FALSE, NULL);
 	if (outer_armed)
 	    vim_input_arm_yield();
     }
@@ -5779,8 +5779,24 @@ vgetorpeek(int advance, int may_yield)
 						&keylen, &timedout, &mapdepth);
 
 		    if (result == map_result_retry)
+		    {
+			/* Mapping/termcode processing consumed or replaced the
+			 * prefix that owned the old finite deadline.  Do not
+			 * carry that completed sub-wait into a new empty-buffer
+			 * wait (e.g. a timed-out <Nop> mapping).  The next
+			 * iteration describes any new pending prefix and can
+			 * attach its own deadline. */
+			if (resumed_request
+				&& vim_input_request_is_waiting(
+						&vim_cur_input_request))
+			{
+			    vim_cur_input_request.deadline.kind =
+						VIM_DEADLINE_INFINITE;
+			    vim_cur_input_request.deadline.at = 0;
+			}
 			// try mapping again
 			continue;
+		    }
 		    if (result == map_result_cache_fail)
 		    {
 			// No raw representation may escape after decoder effects.

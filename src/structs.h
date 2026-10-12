@@ -4777,6 +4777,7 @@ typedef struct cmdarg_S
     int		retval;		// return: CA_* values
     char_u	*searchbuf;	// return: pointer to search pattern or NULL
     int		resumed;	// TRUE when dispatching a resumed continuation
+    int		input_suspended; // this dispatch invocation yielded in a helper
     mouse_event_T *mouse_event;
     mouse_link_T *mouse_context;
 } cmdarg_T;
