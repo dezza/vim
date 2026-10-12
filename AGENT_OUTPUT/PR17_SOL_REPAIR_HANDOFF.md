@@ -2,13 +2,15 @@
 
 ## Status
 
-`B5 REPAIRED — READY FOR FOCUSED RE-REVIEW`
+`CTRL-O RESERVATION FIXED — READY FOR FINAL VERIFICATION`
 
 Integration branch: `ev-pr17-sol-repair`
 
 PR17 Sol repairs commit: `3e1c4e34efad49793b910eaa5d4b127afb2b3a7a` (`Problem: Resumed Normal dispatch can re-WAIT after its owner becomes invalid.`)
 
 B5 corrective commit: `eb425903b248ed4cb27f70ddcdc2153af91babc0` (`Problem: Insert cancellation corrupts lower busy state and nested Insert steals the owner.`)
+
+CTRL-O reservation commit: `41d719147fe2ddf16ba78d8275001d979330cec1` (`Problem: Synchronous CTRL-O restart leaves an executing owner reserved.`)
 
 The integration branch is based on the parallel Luna PR17 tree reviewed by Sol.  Canonical PR17 and PR18-PR20 refs are unchanged.  Readiness here means the reviewed Luna cumulative tree is repaired and validated; it does not mean the canonical PR17 line or its descendants have incorporated these changes.
 
@@ -22,6 +24,7 @@ The branches diverged at PR07, commit `9a0aca9a0124b79e6295e72771995c38df53ba15`
 | Parallel PR17 | `ev-pr17-insert-paste-luna` | `816274e5f8a41208bdef4153ae5c167531c6e6da` | `eb15a00efa1dafbb0ff6b6cad07353b35cf68973` | `8e2ad704d14c9b74156382e69cd38de47ab8a66f` |
 | Initial Sol integration | `ev-pr17-sol-repair` | `3e1c4e34efad49793b910eaa5d4b127afb2b3a7a` | `fbaae65a29816e4133584aad2eb9070234974129` | `816274e5f8a41208bdef4153ae5c167531c6e6da` |
 | B5 repair | `ev-pr17-sol-repair` | `eb425903b248ed4cb27f70ddcdc2153af91babc0` | `ddf8607f0950d4877d204894a30c6c47d0056e59` | `a6e161788cdf8ebb5f3a47a5d16b3347cb0f2e65` |
+| CTRL-O reservation fix | `ev-pr17-sol-repair` | `41d719147fe2ddf16ba78d8275001d979330cec1` | `74b8dabbea499ebc31eb30239e98d2e4d8c54bd0` | `f65c45ee6bd0c0fcf9ca17c7c6bbc6a2d775377d` |
 
 Both PR17 refs contain distinct PR08-PR17 commit sequences after PR07.  `git range-diff` reports materially different patches throughout those sequences.  The tip tree comparison spans 36 paths, with 12,216 insertions and 1,516 deletions from canonical to parallel.  These are alternate implementations, not equivalent refs with one extra repair commit.
 
@@ -65,7 +68,7 @@ The clean baseline was tested in a detached worktree with XIM enabled.  Both tes
 2. **B2, mapping deadline lifetime:** retire the expired finite sub-wait when a resumed retry consumes/replaces its prefix, allowing the following empty-buffer wait to be infinite.  Added `<Nop>` and empty-expression RHS regressions; the log-read assertion is guarded until the log exists.
 3. **B3, nested Normal handler status:** suspension status now lives in the dispatch-local `cmdarg_T`; nested commands cannot inherit an outer handler's return state.  The nested Normal-during-handler-WAIT regression passes.
 4. **B4, Insert helper ownership/status:** helper completion is tied to its owner; literal, digraph, and paste APIs return explicit per-call suspension status.  Nested helper completion and resumed helper regressions pass.
-5. **B5, Insert executing/suspended lifecycle:** Insert continuations bind to the driver's `oparg_T`, distinguish live execution from suspended work, and use the semantic Insert abort path on genuine abandonment.  R1 and R2 are fixed by the B5 corrective commit below.
+5. **B5, Insert executing/suspended lifecycle:** Insert continuations bind to the driver's `oparg_T`, distinguish live execution from suspended work, use the semantic Insert abort path on genuine abandonment, and release completed synchronous reservations.  R1, R2, and CTRL-O synchronous completion are covered below.
 
 ## Final B5 lifecycle repairs
 
@@ -91,6 +94,14 @@ Before the grant guard, the new regression observed `EXP WAIT` while the nested 
 
 The forced event-core unit run also exposed `test_driver_turn_resume_missing_records()`: cancellation returned early when a driver was marked resuming but had neither an owner record nor a lower WAIT, leaving `driver.resuming` set and the pending operator intact.  The shared cancellation path now always clears the invalid driver's state and operator, even when there is no lower request to abandon.  The existing unit regression failed at `event_core_test.c:1256` before the change and passes after it.
 
+### Synchronous CTRL-O restart releases its reservation
+
+The granted restart tail in `normal_end` reserves `owner_oap` before calling `edit()`.  Its suspended branch already pauses and returns, but the synchronous completion path previously fell through without `vim_insert_finish_session(oap)`.  The stale phase-NONE executing reservation then made `vim_insert_session_executing()` reject a later plain Insert yield grant.
+
+After the suspended-continuation branch, a granted synchronous completion now calls `vim_insert_finish_session(oap)`.  The new `Test_insert_yield_ctrl_o_sync_releases_reservation()` uses an expression mapping to queue `i<C-O>3j<Esc>` before the command dispatch, followed by a marker.  It checks that this restart completes without a resumed Insert execution, then starts a fresh Insert and requires its WAIT, resumption, single completion and exact `zddddd` buffer output.
+
+Before the fix, the test failed waiting for the fresh Insert WAIT (`no wait log` after the new `i`).  After the fix, the focused test and existing `Test_insert_yield_ctrl_o_reenter()` both pass.  Inspection found `invoke_edit()` already calls `vim_insert_finish_session()` after synchronous granted completion; the restart tail was the only concrete completion path missing release.
+
 ## Validation
 
 The test tree was the repaired cumulative Luna tree, not a historical milestone checkout.  Build/test commands used the isolated vimdev config for this worktree:
@@ -101,13 +112,13 @@ The test tree was the repaired cumulative Luna tree, not a historical milestone 
 | --- | --- |
 | `vimdev mk -B vim` | Passed after the final B5 changes; linked successfully with GTK3 and XIM. |
 | `vimdev test_event_core_normal_yield` | Passed, 116 tests.  GUI case `Test_normal_yield_gui_writedelay_operator_buffer()` skipped because GUI could not start. |
-| `vimdev test_event_core_insert_yield` | Passed, 28 tests, including R1 and R2. |
+| `vimdev test_event_core_insert_yield` | Passed, 29 tests, including R1, R2, and synchronous CTRL-O restart. |
 | `vimdev test_input test_mapping test_edit test_digraph test_paste test_cmdline` | Passed.  Reported skips: `Test_cd_bslash_completion_windows()` (Windows-only), `Test_redrawtabpanel_error()` (tabpanel feature present). |
 | `vimdev mk -B run_event_core_test` | Passed.  The forced target executed `./event_core_test`; it caught the missing-record cleanup defect before its fix. |
 | `vimdev pre` | Passed after the final B5 changes.  The non-terminal harness emitted `vimcmd` fallback and TTY warnings; no check failed. |
 | `git show --check` on both corrective commits | Passed. |
 
-The R1 and R2 tests were each run red before their respective fixes and green after.  Focused filters were temporarily inserted into `src/testdir/runtest.vim` because this vimdev wrapper did not pass `TEST_FILTER` through; those temporary edits were reverted.  Full Normal, Insert, input/mapping/edit/digraph/paste/Cmdline, forced event-core unit, and preflight checks were rerun on the final B5 tree.  The non-forced `vimdev mk run_event_core_test` invocation did not execute the unit binary in this mirror; the `-B` invocation did and is the recorded unit result.
+The R1, R2, and CTRL-O tests were each run red before their respective fixes and green after.  Focused filters were temporarily inserted into `src/testdir/runtest.vim` because this vimdev wrapper did not pass `TEST_FILTER` through; those temporary edits were reverted.  Full Normal, Insert, input/mapping/edit/digraph/paste/Cmdline, forced event-core unit, and preflight checks were rerun on the final tree.  The non-forced `vimdev mk run_event_core_test` invocation did not execute the unit binary in this mirror; the `-B` invocation did and is the recorded unit result.
 
 ## Remaining risks
 

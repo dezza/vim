@@ -363,8 +363,8 @@ func Test_insert_yield_ctrl_o_reenter()
   call delete('.Xexp_ctrlo_in.txt.swp')
 endfunc
 
-" A CTRL-O restart that receives ESC before any WAIT must release its
-" executing reservation, so a later plain Insert can yield and resume.
+" A synchronous CTRL-O restart must release its executing reservation so a
+" later plain Insert can yield and resume.
 func Test_insert_yield_ctrl_o_sync_releases_reservation()
   CheckRunVimInTerminal
 
