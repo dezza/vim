@@ -240,6 +240,12 @@ vim_insert_continuation_active(void)
 }
 
     int
+vim_insert_session_executing(void)
+{
+    return edit_cont.owner_oap != NULL && edit_cont.executing;
+}
+
+    int
 vim_insert_continuation_owned_by(oparg_T *owner_oap)
 {
     return edit_cont.phase != EDIT_CONT_NONE
@@ -510,7 +516,6 @@ edit(
 	cmdchar_todo = edit_cont.cmdchar_todo;
 #endif
 	did_resume_insert = TRUE;
-	vim_input_arm_resume();
 	if (edit_cont.cancel)
 	{
 	    /* The driver dropped this suspended session.  Complete the same
@@ -521,6 +526,7 @@ edit(
 	    c = ESC;
 	    goto doESCkey;
 	}
+	vim_input_arm_resume();
 	/* The first key is implied by the helper id (read destinations
 	 * are never persisted); rejoin at the recorded read. */
 	if (edit_cont.helper == EDIT_HELPER_CTRLBSL)

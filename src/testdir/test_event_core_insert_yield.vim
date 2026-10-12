@@ -18,6 +18,15 @@ func s:InsertGateWaitCountKeys(log, cb, wait_count, mut)
         \ .. " | call timer_start(100, g:InsertGate)\<CR>"
 endfunc
 
+func s:InsertGateAbandonKeys(log, cb, mut)
+  return ":let g:InsertAbandonGate = {t -> filereadable('" .. a:cb .. "') ? 0 : ("
+        \ .. "filereadable('" .. a:log .. "') && len(filter(readfile('" .. a:log
+        \ .. "'), 'v:val =~# \"^EXP ABANDON\"')) > 0"
+        \ .. " ? execute(\"" .. a:mut .. " | call writefile(['CB'], '" .. a:cb
+        \ .. "')\") : timer_start(100, g:InsertAbandonGate))}"
+        \ .. " | call timer_start(100, g:InsertAbandonGate)\<CR>"
+endfunc
+
 func Test_insert_yield_two_turn()
   CheckRunVimInTerminal
 
@@ -1160,19 +1169,32 @@ endfunc
 " processing of the key that woke the outer wait).
 func Test_insert_yield_dropped_resume_exit_cleanup()
   CheckRunVimInTerminal
+  CheckFeature timers
 
   for mode in ['i', 'R']
     let stem = 'Xexp_drop_' .. (mode ==# 'i' ? 'ins' : 'rep')
     let log = getcwd() .. '/' .. stem .. '.log'
     let leaves = stem .. '_leaves.txt'
+    let disabled = stem .. '_drop_disabled.txt'
     let script = stem .. '.vim'
     let out = stem .. '_out.txt'
     call delete(log)
     call delete(leaves)
+    call delete(disabled)
     call delete(out)
     call delete('.' .. stem .. '.txt.swp')
     call writefile(['aaa'], stem .. '.txt')
-    call writefile(["autocmd InsertLeave * call writefile(['leave'], '" .. leaves .. "', 'a')"], script)
+    call writefile([
+          \ "autocmd InsertLeave * call writefile(['leave'], '" .. leaves .. "', 'a')",
+          \ 'func DisableDrop(timer)',
+          \ "  if filereadable('" .. log .. "') && len(filter(readfile('" .. log .. "'), 'v:val =~# \"^EXP ABANDON\"')) == 1",
+          \ '    unlet $VIM_EXP_DROP_RESUME',
+          \ "    call writefile(['disabled'], '" .. disabled .. "')",
+          \ '  else',
+          \ '    call timer_start(100, function(''DisableDrop''))',
+          \ '  endif',
+          \ 'endfunc',
+          \ 'call timer_start(100, function(''DisableDrop''))'], script)
 
     let buf = RunVimInTerminal('-n -S ' .. script .. ' ' .. stem .. '.txt',
           \ #{rows: 10,
@@ -1180,6 +1202,8 @@ func Test_insert_yield_dropped_resume_exit_cleanup()
           \          VIM_EXP_DROP_RESUME: '1',
           \          VIM_EXP_LOG: log}})
     call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+    call term_sendkeys(buf, s:InsertGateAbandonKeys(log, disabled,
+          \ 'unlet $VIM_EXP_DROP_RESUME'))
     call term_sendkeys(buf, mode)
     call WaitForAssert({-> assert_true(filereadable(log)
           \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1)})
@@ -1192,20 +1216,106 @@ func Test_insert_yield_dropped_resume_exit_cleanup()
     call WaitForAssert({-> assert_true(filereadable(leaves))})
     call assert_equal(['leave'], readfile(leaves))
     call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP INSERT EXEC"'))
+    call WaitForAssert({-> assert_true(filereadable(disabled))})
+
+    " A fresh granted session must still reach WAIT after cancellation
+    " balanced the lower request's busy ownership.
+    call term_sendkeys(buf, 'i')
+    call WaitForAssert({-> assert_equal(2,
+          \ len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))})
+    call term_sendkeys(buf, 'y')
+    call WaitForAssert({-> assert_equal(3,
+          \ len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))})
+    call WaitForAssert({-> assert_match('yaa', term_getline(buf, 1))})
+    call term_sendkeys(buf, "\<Esc>")
+    call WaitForAssert({-> assert_equal(1,
+          \ len(filter(readfile(log), 'v:val =~# "^EXP INSERT EXEC"')))})
+    call assert_equal(['leave', 'leave'], readfile(leaves))
 
     call term_sendkeys(buf, ":w! " .. out .. "\<CR>")
     call WaitForAssert({-> assert_true(filereadable(out))})
     call StopVimInTerminal(buf)
-    call assert_equal(['aa'], readfile(out))
+    call assert_equal(['yaa'], readfile(out))
 
     only!
     call delete(log)
     call delete(leaves)
+    call delete(disabled)
     call delete(stem .. '.txt')
     call delete(script)
     call delete(out)
     call delete('.' .. stem .. '.txt.swp')
   endfor
+endfunc
+
+" A nested command-window Insert may run while an outer granted Insert
+" expression is executing, before that outer session has reached its first
+" WAIT.  The nested frame must not replace the outer session reservation.
+func Test_insert_yield_expression_cedit_nested_before_first_wait()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_cedit_first.log'
+  let entered = 'Xexp_ins_cedit_first_entered.txt'
+  let script = 'Xexp_ins_cedit_first_setup.vim'
+  call delete(log)
+  call delete(entered)
+  call writefile(['aaa'], 'Xexp_ins_cedit_first_in.txt')
+  call delete('Xexp_ins_cedit_first_out.txt')
+  call delete('.Xexp_ins_cedit_first_in.txt.swp')
+  call writefile([
+        \ "execute 'set cedit=' .. nr2char(6)",
+        \ "autocmd CmdwinEnter * call writefile(['entered'], '" .. entered .. "')"], script)
+
+  let buf = RunVimInTerminal('-n -S ' .. script .. ' Xexp_ins_cedit_first_in.txt',
+        \ #{rows: 12,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  " Type through the outer main read without yielding, then enter cedit
+  " from the expression prompt before that session's first WAIT.
+  call term_sendkeys(buf, 'i' .. nr2char(18) .. '=')
+  call TermWait(buf, 200)
+  call assert_equal([], filereadable(log) ? readfile(log) : [])
+  call term_sendkeys(buf, nr2char(6))
+  call term_sendkeys(buf, "\<CR>")
+  call WaitForAssert({-> assert_true(filereadable(entered),
+        \ string(map(range(1, 12), {_, row -> term_getline(buf, row)})))})
+  call assert_equal([], filereadable(log)
+        \ ? filter(readfile(log), 'v:val =~# "^EXP WAIT"') : [])
+  call term_sendkeys(buf, 'i')
+  call TermWait(buf, 200)
+  call assert_equal([], filereadable(log)
+        \ ? filter(readfile(log), 'v:val =~# "^EXP WAIT"') : [])
+  call term_sendkeys(buf, 'nr2char(88)' .. "\<Esc>\<CR>")
+
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == 1,
+        \ string(filereadable(log) ? readfile(log) : []) .. ' ' ..
+        \ string(map(range(1, 12), {_, row -> term_getline(buf, row)})))})
+  call WaitForAssert({-> assert_match('Xaaa', term_getline(buf, 1))})
+  call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP ABANDON"'))
+
+  call term_sendkeys(buf, 'y')
+  call WaitForAssert({-> assert_equal(2,
+        \ len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))})
+  call WaitForAssert({-> assert_match('Xyaaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_equal(1,
+        \ len(filter(readfile(log), 'v:val =~# "^EXP INSERT EXEC"')))})
+
+  call term_sendkeys(buf, ":w! Xexp_ins_cedit_first_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_cedit_first_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['Xyaaa'], readfile('Xexp_ins_cedit_first_out.txt'))
+
+  only!
+  call delete(log)
+  call delete(entered)
+  call delete(script)
+  call delete('Xexp_ins_cedit_first_in.txt')
+  call delete('Xexp_ins_cedit_first_out.txt')
+  call delete('.Xexp_ins_cedit_first_in.txt.swp')
 endfunc
 
 " A nested command-window driver is foreign work while the outer Insert

@@ -1430,12 +1430,7 @@ vim_editor_cancel_continuation(vim_editor_driver_T *driver)
     int edit_retval = FALSE;
     int insert_owned = vim_insert_continuation_suspended_by(&driver->oa);
     int normal_owned = vim_normal_continuation_suspended_by(&driver->oa);
-    int orphaned_wait = vim_input_request_is_waiting(&vim_cur_input_request)
-	&& !vim_normal_continuation_exists()
-	&& !vim_insert_continuation_active();
 
-    if (!insert_owned && !normal_owned && !orphaned_wait)
-	return;
     driver->resuming = FALSE;
     if (insert_owned)
     {

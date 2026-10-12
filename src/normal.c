@@ -1964,7 +1964,8 @@ normal_end:
 	{
 	    insert_yield_ok = vim_input_yield_allowed() && !ex_normal_busy
 		&& !(State & MODE_INSERT)
-		&& !vim_insert_continuation_active();
+		&& !vim_insert_continuation_active()
+		&& !vim_insert_session_executing();
 	    if (insert_yield_ok)
 	    {
 		vim_insert_allow_yield_once();
@@ -8393,7 +8394,8 @@ invoke_edit(
     insert_yield_ok = vim_input_yield_allowed()
 	&& cap->oap->op_type == OP_NOP && cap->oap->regname == 0
 	&& !VIsual_active && !ex_normal_busy && !(State & MODE_INSERT)
-	&& !vim_insert_continuation_active();
+	&& !vim_insert_continuation_active()
+	&& !vim_insert_session_executing();
     if (insert_yield_ok)
     {
 	vim_insert_allow_yield_once();

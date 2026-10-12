@@ -4,6 +4,7 @@ void vim_insert_arm_resume(void);
 int vim_insert_take_resume(void);
 void vim_insert_discard_continuation(void);
 int vim_insert_continuation_active(void);
+int vim_insert_session_executing(void);
 int vim_insert_continuation_owned_by(oparg_T *owner_oap);
 int vim_insert_continuation_suspended_by(oparg_T *owner_oap);
 void vim_insert_pause(oparg_T *owner_oap);
