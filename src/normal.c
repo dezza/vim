@@ -8227,7 +8227,7 @@ nv_edit(cmdarg_T *cap)
 	clearop(cap->oap);
 	if (cap->cmdchar == K_PS)
 	    // drop the pasted text
-	    bracketed_paste(PASTE_INSERT, TRUE, NULL);
+	    bracketed_paste(PASTE_INSERT, TRUE, NULL, FALSE, FALSE);
     }
     else if (cap->cmdchar == K_PS && VIsual_active)
     {
@@ -8329,7 +8329,7 @@ nv_edit(cmdarg_T *cap)
     }
     else if (cap->cmdchar == K_PS)
 	// drop the pasted text
-	bracketed_paste(PASTE_INSERT, TRUE, NULL);
+	bracketed_paste(PASTE_INSERT, TRUE, NULL, FALSE, FALSE);
 }
 
 /*

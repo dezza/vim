@@ -4363,7 +4363,7 @@ plain_vgetc(void)
 	int outer_armed = vim_input_take_yield_arm();
 	// Only handle the first pasted character.  Drop the rest, since we
 	// don't know what to do with it.
-	c = bracketed_paste(PASTE_ONE_CHAR, FALSE, NULL);
+	c = bracketed_paste(PASTE_ONE_CHAR, FALSE, NULL, FALSE, FALSE);
 	if (outer_armed)
 	    vim_input_arm_yield();
     }

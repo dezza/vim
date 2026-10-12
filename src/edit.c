@@ -50,7 +50,8 @@ typedef enum
     EDIT_HELPER_CTRLR2,     // suspended at the ins_reg() literal third-key read
     EDIT_HELPER_CTRLV,      // suspended in the get_literal() digit loop
     EDIT_HELPER_DIGRAPH,    // suspended at the ins_digraph() first-key read
-    EDIT_HELPER_DIGRAPH2    // suspended at the ins_digraph() second-key read
+    EDIT_HELPER_DIGRAPH2,   // suspended at the ins_digraph() second-key read
+    EDIT_HELPER_PASTE       // suspended in bracketed_paste() Insert loop
 } edit_helper_T;
 
 typedef struct
@@ -69,6 +70,10 @@ typedef struct
     int			lit_did_putchar;// CTRLV only: echo state
     int			dig_c;		// DIGRAPH2 only: first key
     int			dig_did_putchar;// DIGRAPH/DIGRAPH2: echo state
+    char_u		paste_end[NUMBUFLEN]; // PASTE: owned end marker
+    int			paste_end_len;	// PASTE: -1 means no end marker
+    char_u		paste_buf[NUMBUFLEN + MB_MAXBYTES]; // partial marker
+    int			paste_idx;	// PASTE: partial marker length
     int			cmdchar;
     long		count;
     int			nomove;
@@ -104,6 +109,25 @@ static int edit_resume_armed = FALSE;
 // reads with their caller frames intact.  Consumed into a session flag
 // at edit() entry, so a stale grant can never leak into another call.
 static int insert_allow_once = FALSE;
+
+/*
+ * Record the main Insert frame shared by every suspend site, so newly
+ * added fields cannot be omitted at one helper boundary.  Feature-gated
+ * fields (old_topfill, cmdchar_todo) stay explicit at each site.
+ */
+#define INSERT_RECORD_MAIN_FIELDS() \
+    do { \
+	edit_cont.yield_ok = session_yield_ok; \
+	edit_cont.cmdchar = cmdchar; \
+	edit_cont.count = count; \
+	edit_cont.nomove = nomove; \
+	edit_cont.lastc = lastc; \
+	edit_cont.replaceState = replaceState; \
+	edit_cont.inserted_space = inserted_space; \
+	edit_cont.line_is_white = line_is_white; \
+	edit_cont.old_topline = old_topline; \
+	edit_cont.ins_just_started = ins_just_started; \
+    } while (0)
 
     void
 vim_insert_allow_yield_once(void)
@@ -427,6 +451,11 @@ edit(
 	    goto resume_insert_digraph;
 	}
 #endif
+	if (edit_cont.helper == EDIT_HELPER_PASTE)
+	{
+	    c = K_PS;
+	    goto resume_insert_paste;
+	}
 	goto resume_insert_main;
     }
     // Fresh session: consume any entry grant (plain Insert / restart
@@ -935,19 +964,10 @@ resume_insert_main:
 			{
 			    edit_cont.phase = EDIT_CONT_MAIN;
 			    edit_cont.helper = EDIT_HELPER_NONE;
-			    edit_cont.yield_ok = session_yield_ok;
-			    edit_cont.cmdchar = cmdchar;
-			    edit_cont.count = count;
-			    edit_cont.nomove = nomove;
-			    edit_cont.lastc = lastc;
-			    edit_cont.replaceState = replaceState;
-			    edit_cont.inserted_space = inserted_space;
-			    edit_cont.line_is_white = line_is_white;
-			    edit_cont.old_topline = old_topline;
+			    INSERT_RECORD_MAIN_FIELDS();
 #ifdef FEAT_DIFF
 			    edit_cont.old_topfill = old_topfill;
 #endif
-			    edit_cont.ins_just_started = ins_just_started;
 #ifdef FEAT_JOB_CHANNEL
 			    edit_cont.cmdchar_todo = cmdchar_todo;
 #endif
@@ -1113,18 +1133,10 @@ resume_insert_ctrlbsl:
 		    {
 			edit_cont.phase = EDIT_CONT_MAIN;
 			edit_cont.helper = EDIT_HELPER_CTRLBSL;
-			edit_cont.cmdchar = cmdchar;
-			edit_cont.count = count;
-			edit_cont.nomove = nomove;
-			edit_cont.lastc = lastc;
-			edit_cont.replaceState = replaceState;
-			edit_cont.inserted_space = inserted_space;
-			edit_cont.line_is_white = line_is_white;
-			edit_cont.old_topline = old_topline;
+			INSERT_RECORD_MAIN_FIELDS();
 #ifdef FEAT_DIFF
 			edit_cont.old_topfill = old_topfill;
 #endif
-			edit_cont.ins_just_started = ins_just_started;
 #ifdef FEAT_JOB_CHANNEL
 			edit_cont.cmdchar_todo = cmdchar_todo;
 #endif
@@ -1173,18 +1185,10 @@ resume_insert_ctrlbsl:
 		if (edit_cont.phase == EDIT_CONT_NONE || did_resume_insert)
 		{
 		    edit_cont.phase = EDIT_CONT_MAIN;
-		    edit_cont.cmdchar = cmdchar;
-		    edit_cont.count = count;
-		    edit_cont.nomove = nomove;
-		    edit_cont.lastc = lastc;
-		    edit_cont.replaceState = replaceState;
-		    edit_cont.inserted_space = inserted_space;
-		    edit_cont.line_is_white = line_is_white;
-		    edit_cont.old_topline = old_topline;
+		    INSERT_RECORD_MAIN_FIELDS();
 #ifdef FEAT_DIFF
 		    edit_cont.old_topfill = old_topfill;
 #endif
-		    edit_cont.ins_just_started = ins_just_started;
 #ifdef FEAT_JOB_CHANNEL
 		    edit_cont.cmdchar_todo = cmdchar_todo;
 #endif
@@ -1395,18 +1399,10 @@ resume_insert_ctrlr:
 		if (edit_cont.phase == EDIT_CONT_NONE || did_resume_insert)
 		{
 		    edit_cont.phase = EDIT_CONT_MAIN;
-		    edit_cont.cmdchar = cmdchar;
-		    edit_cont.count = count;
-		    edit_cont.nomove = nomove;
-		    edit_cont.lastc = lastc;
-		    edit_cont.replaceState = replaceState;
-		    edit_cont.inserted_space = inserted_space;
-		    edit_cont.line_is_white = line_is_white;
-		    edit_cont.old_topline = old_topline;
+		    INSERT_RECORD_MAIN_FIELDS();
 #ifdef FEAT_DIFF
 		    edit_cont.old_topfill = old_topfill;
 #endif
-		    edit_cont.ins_just_started = ins_just_started;
 #ifdef FEAT_JOB_CHANNEL
 		    edit_cont.cmdchar_todo = cmdchar_todo;
 #endif
@@ -1430,18 +1426,10 @@ resume_insert_ctrlr:
 		{
 		    edit_cont.phase = EDIT_CONT_MAIN;
 		    edit_cont.helper = EDIT_HELPER_CTRLG;
-		    edit_cont.cmdchar = cmdchar;
-		    edit_cont.count = count;
-		    edit_cont.nomove = nomove;
-		    edit_cont.lastc = lastc;
-		    edit_cont.replaceState = replaceState;
-		    edit_cont.inserted_space = inserted_space;
-		    edit_cont.line_is_white = line_is_white;
-		    edit_cont.old_topline = old_topline;
+		    INSERT_RECORD_MAIN_FIELDS();
 #ifdef FEAT_DIFF
 		    edit_cont.old_topfill = old_topfill;
 #endif
-		    edit_cont.ins_just_started = ins_just_started;
 #ifdef FEAT_JOB_CHANNEL
 		    edit_cont.cmdchar_todo = cmdchar_todo;
 #endif
@@ -1568,7 +1556,28 @@ resume_insert_ctrlr:
 	    break;
 
 	case K_PS:
-	    bracketed_paste(PASTE_INSERT, FALSE, NULL);
+resume_insert_paste:
+	    bracketed_paste(PASTE_INSERT, FALSE, NULL, did_resume_insert,
+			    session_yield_ok);
+	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		/* Suspend inside the paste island (which unwound its own
+		 * temporaries and recorded its parser state): persist the
+		 * main frame for resume. */
+		if (edit_cont.phase == EDIT_CONT_NONE || did_resume_insert)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    INSERT_RECORD_MAIN_FIELDS();
+#ifdef FEAT_DIFF
+		    edit_cont.old_topfill = old_topfill;
+#endif
+#ifdef FEAT_JOB_CHANNEL
+		    edit_cont.cmdchar_todo = cmdchar_todo;
+#endif
+		}
+		return FALSE;
+	    }
+	    insert_helper_completed();
 	    if (cmdchar == K_PS)
 		// invoked from normal mode, bail out
 		goto doESCkey;
@@ -1834,18 +1843,10 @@ resume_insert_ctrlr:
 		if (edit_cont.phase == EDIT_CONT_NONE || did_resume_insert)
 		{
 		    edit_cont.phase = EDIT_CONT_MAIN;
-		    edit_cont.cmdchar = cmdchar;
-		    edit_cont.count = count;
-		    edit_cont.nomove = nomove;
-		    edit_cont.lastc = lastc;
-		    edit_cont.replaceState = replaceState;
-		    edit_cont.inserted_space = inserted_space;
-		    edit_cont.line_is_white = line_is_white;
-		    edit_cont.old_topline = old_topline;
+		    INSERT_RECORD_MAIN_FIELDS();
 # ifdef FEAT_DIFF
 		    edit_cont.old_topfill = old_topfill;
 # endif
-		    edit_cont.ins_just_started = ins_just_started;
 # ifdef FEAT_JOB_CHANNEL
 		    edit_cont.cmdchar_todo = cmdchar_todo;
 # endif
@@ -5283,27 +5284,60 @@ ins_bs(
  * Handle receiving P_PS: start paste mode.  Inserts the following text up to
  * P_PE literally.
  * When "drop" is TRUE then consume the text and drop it.
+ * Only the edit-loop Insert call (keep mode, no growth array) may yield;
+ * all other callers retain their legacy blocking behavior.
  */
     int
-bracketed_paste(paste_mode_T mode, int drop, garray_T *gap)
+bracketed_paste(paste_mode_T mode, int drop, garray_T *gap, int resumed,
+							int yield_ok)
 {
     int		c;
     char_u	buf[NUMBUFLEN + MB_MAXBYTES];
     int		idx = 0;
-    char_u	*end = find_termcode((char_u *)"PE");
+    char_u	*end = NULL;
     int		ret_char = -1;
-    int		save_allow_keys = allow_keys;
-    int		save_paste = p_paste;
+    int		save_allow_keys;
+    int		save_paste;
+    // Yield gate for the Insert island only.  The nested PASTE_ONE_CHAR
+    // read and all non-Insert callers keep legacy blocking behavior.
+    int		may_yield_here = !drop && gap == NULL && mode == PASTE_INSERT
+				&& (State & MODE_INSERT) != 0 && yield_ok;
 
-    // If the end code is too long we can't detect it, read everything.
-    if (end != NULL && STRLEN(end) >= NUMBUFLEN)
-	end = NULL;
+    if (resumed && edit_cont.helper == EDIT_HELPER_PASTE)
+    {
+	/* Re-capture this slice's incoming option values.  They may have
+	 * changed while the driver was WAITed.  The end marker is copied
+	 * into the continuation; its find_termcode() pointer is borrowed. */
+	save_allow_keys = allow_keys;
+	save_paste = p_paste;
+	if (edit_cont.paste_end_len >= 0)
+	{
+	    end = edit_cont.paste_end;
+	    if (STRLEN(end) >= NUMBUFLEN)
+		end = NULL;
+	}
+	idx = edit_cont.paste_idx;
+	if (idx > 0)
+	    mch_memmove(buf, edit_cont.paste_buf, (size_t)idx);
+	buf[idx] = NUL;
+	if (!p_paste)
+	    set_option_value_give_err((char_u *)"paste", TRUE, NULL, 0);
+    }
+    else
+    {
+	end = find_termcode((char_u *)"PE");
+	// If the end code is too long we can't detect it, read everything.
+	if (end != NULL && STRLEN(end) >= NUMBUFLEN)
+	    end = NULL;
+	save_allow_keys = allow_keys;
+	save_paste = p_paste;
+	if (!p_paste)
+	    // Also have the side effects of setting 'paste' to make it work much
+	    // faster.
+	    set_option_value_give_err((char_u *)"paste", TRUE, NULL, 0);
+    }
     ++no_mapping;
     allow_keys = 0;
-    if (!p_paste)
-	// Also have the side effects of setting 'paste' to make it work much
-	// faster.
-	set_option_value_give_err((char_u *)"paste", TRUE, NULL, 0);
 
     for (;;)
     {
@@ -5311,8 +5345,48 @@ bracketed_paste(paste_mode_T mode, int drop, garray_T *gap)
 	if (end == NULL && vpeekc() == NUL)
 	    break;
 	do
+	{
+	    if (may_yield_here)
+		vim_input_arm_yield();
 	    c = vgetc();
-	while (c == K_IGNORE || c == K_VER_SCROLLBAR || c == K_HOR_SCROLLBAR);
+	    {
+		int yielded_here = may_yield_here
+				&& !vim_input_take_yield_arm();
+
+		if (yielded_here
+			&& vim_input_request_is_waiting(&vim_cur_input_request))
+		{
+		    /* Suspend: unwind this island's temporary input state,
+		     * then save owned marker bytes and any partial prefix. */
+		    --no_mapping;
+		    allow_keys = save_allow_keys;
+		    if (!save_paste)
+			set_option_value_give_err((char_u *)"paste", FALSE,
+								NULL, 0);
+		    if (edit_cont.phase == EDIT_CONT_NONE || resumed)
+		    {
+			edit_cont.phase = EDIT_CONT_MAIN;
+			edit_cont.helper = EDIT_HELPER_PASTE;
+			if (end == NULL)
+			    edit_cont.paste_end_len = -1;
+			else
+			{
+			    size_t end_len = STRLEN(end);
+
+			    if (end != edit_cont.paste_end)
+				mch_memmove(edit_cont.paste_end, end,
+							end_len + 1);
+			    edit_cont.paste_end_len = (int)end_len;
+			}
+			if (idx > 0)
+			    mch_memmove(edit_cont.paste_buf, buf, (size_t)idx);
+			edit_cont.paste_idx = idx;
+		    }
+		    return -1;
+		}
+	    }
+	} while (c == K_IGNORE || c == K_VER_SCROLLBAR
+						|| c == K_HOR_SCROLLBAR);
 
 	if (c == NUL || got_int || (ex_normal_busy > 0 && c == Ctrl_C))
 	    // When CTRL-C was encountered the typeahead will be flushed and we

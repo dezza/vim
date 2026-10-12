@@ -782,3 +782,218 @@ func Test_insert_yield_ctrl_v_twice()
   call delete('Xexp_ins_cv2_out.txt')
   call delete('.Xexp_ins_cv2_in.txt.swp')
 endfunc
+
+func Test_insert_yield_bracketed_paste()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_bp.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_bp_in.txt')
+  call delete('Xexp_ins_bp_out.txt')
+  call delete('.Xexp_ins_bp_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_bp_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+
+  " Split the paste at the ESC prefix of the end marker.
+  call term_sendkeys(buf, "\<Esc>[200~hel\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) >= 2)})
+  call WaitForAssert({-> assert_match('helaaa', term_getline(buf, 1))})
+
+  " Resume from the saved marker prefix.  The end marker stays silent.
+  call term_sendkeys(buf, '[201~')
+  call WaitForAssert({-> assert_match('helaaa', term_getline(buf, 1))})
+  call WaitForAssert({-> assert_true(
+        \ stridx(term_getline(buf, 1), '[201~') == -1)})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+  call term_sendkeys(buf, ":w! Xexp_ins_bp_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_bp_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['helaaa'], readfile('Xexp_ins_bp_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_bp_in.txt')
+  call delete('Xexp_ins_bp_out.txt')
+  call delete('.Xexp_ins_bp_in.txt.swp')
+endfunc
+
+func Test_insert_yield_paste_keeps_semantics()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_ps.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_ps_in.txt')
+  call delete('Xexp_ins_ps_out.txt')
+  call delete('.Xexp_ins_ps_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_ps_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, ":set smartindent\<CR>")
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+
+  " Suspend with '{' inserted and the pasted newline still pending.
+  call term_sendkeys(buf, "\<Esc>[200~{")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) >= 2)})
+
+  " The resumed newline remains raw under the temporary 'paste' option.
+  call term_sendkeys(buf, "\<CR>foo\<Esc>[201~")
+  call WaitForAssert({-> assert_match('fooaaa', term_getline(buf, 2))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+  call term_sendkeys(buf, ":w! Xexp_ins_ps_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_ps_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['{', 'fooaaa'], readfile('Xexp_ins_ps_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_ps_in.txt')
+  call delete('Xexp_ins_ps_out.txt')
+  call delete('.Xexp_ins_ps_in.txt.swp')
+endfunc
+
+func Test_insert_yield_paste_keeps_user_paste()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_pu.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_pu_in.txt')
+  call delete('Xexp_ins_pu_out.txt')
+  call delete('Xexp_ins_pu_flag.txt')
+  call delete('.Xexp_ins_pu_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_pu_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, ":set paste\<CR>")
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+
+  call term_sendkeys(buf, "\<Esc>[200~xy")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) >= 2)})
+  call term_sendkeys(buf, "z\<Esc>[201~")
+  call WaitForAssert({-> assert_match('xyzaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+  call term_sendkeys(buf, ":call writefile([string(&paste)], 'Xexp_ins_pu_flag.txt')\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_pu_flag.txt'))})
+  call term_sendkeys(buf, ":w! Xexp_ins_pu_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_pu_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['1'], readfile('Xexp_ins_pu_flag.txt'))
+  call assert_equal(['xyzaaa'], readfile('Xexp_ins_pu_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_pu_in.txt')
+  call delete('Xexp_ins_pu_out.txt')
+  call delete('Xexp_ins_pu_flag.txt')
+  call delete('.Xexp_ins_pu_in.txt.swp')
+endfunc
+
+func Test_insert_yield_block_paste_stays_sync()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_blk_paste.log'
+  call delete(log)
+  call writefile(['aaa', 'bbb', 'ccc'], 'Xexp_blk_paste_in.txt')
+  call delete('Xexp_blk_paste_out.txt')
+  call delete('.Xexp_blk_paste_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_blk_paste_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<C-V>jjI")
+  call TermWait(buf, 500)
+  call term_sendkeys(buf, "\<Esc>[200~hel\<Esc>")
+  call TermWait(buf, 800)
+  if filereadable(log)
+    call assert_equal([], filter(readfile(log), 'v:val =~# "^EXP WAIT"'))
+  endif
+
+  call term_sendkeys(buf, '[201~')
+  call TermWait(buf, 500)
+  call term_sendkeys(buf, "\<Esc>")
+  call TermWait(buf, 500)
+  call term_sendkeys(buf, ":w! Xexp_blk_paste_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_blk_paste_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['helaaa', 'helbbb', 'helccc'],
+        \ readfile('Xexp_blk_paste_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_blk_paste_in.txt')
+  call delete('Xexp_blk_paste_out.txt')
+  call delete('.Xexp_blk_paste_in.txt.swp')
+endfunc
+
+func Test_insert_yield_second_paste_starts_fresh()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_bp2.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_bp2_in.txt')
+  call delete('Xexp_ins_bp2_out.txt')
+  call delete('.Xexp_ins_bp2_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_bp2_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, "\<Esc>[200~AB\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) >= 2)})
+  call term_sendkeys(buf, "[201~\<Esc>[200~CD\<Esc>[201~")
+  call WaitForAssert({-> assert_match('ABCDaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+  call term_sendkeys(buf, ":w! Xexp_ins_bp2_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_bp2_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['ABCDaaa'], readfile('Xexp_ins_bp2_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_bp2_in.txt')
+  call delete('Xexp_ins_bp2_out.txt')
+  call delete('.Xexp_ins_bp2_in.txt.swp')
+endfunc

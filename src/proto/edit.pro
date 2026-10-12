@@ -42,7 +42,7 @@ void replace_push(int c);
 int replace_push_mb(char_u *p);
 void replace_join(int off);
 int hkmap(int c);
-int bracketed_paste(paste_mode_T mode, int drop, garray_T *gap);
+int bracketed_paste(paste_mode_T mode, int drop, garray_T *gap, int resumed, int yield_ok);
 void ins_scroll(void);
 void ins_horscroll(void);
 int ins_eol(int c);
