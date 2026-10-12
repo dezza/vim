@@ -45,7 +45,9 @@ typedef enum
 {
     EDIT_HELPER_NONE,
     EDIT_HELPER_CTRLBSL,    // suspended at the CTRL-\ second-key read
-    EDIT_HELPER_CTRLG       // suspended at the ins_ctrl_g() second-key read
+    EDIT_HELPER_CTRLG,      // suspended at the ins_ctrl_g() second-key read
+    EDIT_HELPER_CTRLR,      // suspended at the ins_reg() register-name read
+    EDIT_HELPER_CTRLR2      // suspended at the ins_reg() literal third-key read
 } edit_helper_T;
 
 typedef struct
@@ -53,6 +55,8 @@ typedef struct
     edit_cont_phase_T	phase;
     edit_helper_T	helper;
     int			yield_ok;	// session may yield (entry grant)
+    int			reg_literally;	// CTRLR2 only: first key
+    int			reg_vis_active;	// CTRLR/CTRLR2: VIsual snapshot
     int			cmdchar;
     long		count;
     int			nomove;
@@ -211,7 +215,7 @@ static void mb_replace_pop_ins(int cc);
 static void replace_flush(void);
 static void replace_do_bs(int limit_col);
 static int del_char_after_col(int limit_col);
-static void ins_reg(void);
+static int ins_reg(int resumed, int yield_ok);
 static int ins_ctrl_g(int yield_ok, int resume);
 static void ins_ctrl_hat(void);
 static int  ins_esc(long *count, int cmdchar, int nomove);
@@ -391,6 +395,12 @@ edit(
 	{
 	    c = Ctrl_G;
 	    goto resume_insert_ctrlg;
+	}
+	if (edit_cont.helper == EDIT_HELPER_CTRLR
+		|| edit_cont.helper == EDIT_HELPER_CTRLR2)
+	{
+	    c = Ctrl_R;
+	    goto resume_insert_ctrlr;
 	}
 	goto resume_insert_main;
     }
@@ -1324,7 +1334,34 @@ doESCkey:
 	case Ctrl_R:	// insert the contents of a register
 	    if (ctrl_x_mode_register() && !ins_compl_active())
 		goto docomplete;
-	    ins_reg();
+resume_insert_ctrlr:
+	    if (ins_reg(did_resume_insert, session_yield_ok))
+	    {
+		/* Suspend inside the helper (which unwound its own
+		 * temporaries and recorded its read site): persist the main
+		 * frame for resume. */
+		if (edit_cont.phase == EDIT_CONT_NONE || did_resume_insert)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    edit_cont.cmdchar = cmdchar;
+		    edit_cont.count = count;
+		    edit_cont.nomove = nomove;
+		    edit_cont.lastc = lastc;
+		    edit_cont.replaceState = replaceState;
+		    edit_cont.inserted_space = inserted_space;
+		    edit_cont.line_is_white = line_is_white;
+		    edit_cont.old_topline = old_topline;
+#ifdef FEAT_DIFF
+		    edit_cont.old_topfill = old_topfill;
+#endif
+		    edit_cont.ins_just_started = ins_just_started;
+#ifdef FEAT_JOB_CHANNEL
+		    edit_cont.cmdchar_todo = cmdchar_todo;
+#endif
+		}
+		return FALSE;
+	    }
+	    insert_helper_completed();
 	    auto_format(FALSE, TRUE);
 	    inserted_space = FALSE;
 	    break;
@@ -3951,25 +3988,37 @@ hkmap(int c)
 }
 #endif
 
-    static void
-ins_reg(void)
+    static int
+ins_reg(int resumed, int yield_ok)
 {
     int		need_redraw = FALSE;
     int		regname;
     int		literally = 0;
     int		vis_active = VIsual_active;
 
-    /*
-     * If we are going to wait for a character, show a '"'.
-     */
-    pc_status = PC_STATUS_UNSET;
-    if (redrawing() && !char_avail())
+    if (resumed && (edit_cont.helper == EDIT_HELPER_CTRLR
+		    || edit_cont.helper == EDIT_HELPER_CTRLR2))
     {
-	// may need to redraw when no more chars available now
-	ins_redraw(FALSE);
+	/* The echo prologue already ran.  Restore only the payload that
+	 * belongs to this helper; a different helper later in this resumed
+	 * turn takes a fresh snapshot. */
+	literally = edit_cont.reg_literally;
+	vis_active = edit_cont.reg_vis_active;
+    }
+    else
+    {
+	/*
+	 * If we are going to wait for a character, show a '"'.
+	 */
+	pc_status = PC_STATUS_UNSET;
+	if (redrawing() && !char_avail())
+	{
+	    // may need to redraw when no more chars available now
+	    ins_redraw(FALSE);
 
-	edit_putchar('"', TRUE);
-	add_to_showcmd_c(Ctrl_R);
+	    edit_putchar('"', TRUE);
+	    add_to_showcmd_c(Ctrl_R);
+	}
     }
 
 #ifdef USE_ON_FLY_SCROLL
@@ -3982,14 +4031,69 @@ ins_reg(void)
      */
     ++no_mapping;
     ++allow_keys;
-    regname = plain_vgetc();
-    LANGMAP_ADJUST(regname, TRUE);
-    if (regname == Ctrl_R || regname == Ctrl_O || regname == Ctrl_P)
+    if (!resumed || edit_cont.helper != EDIT_HELPER_CTRLR2)
     {
-	// Get a third key for literal register insertion
-	literally = regname;
-	add_to_showcmd_c(literally);
+	if (yield_ok)
+	    vim_input_arm_yield();
 	regname = plain_vgetc();
+	{
+	    int yielded_here = yield_ok && !vim_input_take_yield_arm();
+
+	    if (yielded_here
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		/* Suspend: unwind only this helper's owned temporaries
+		 * so no temporary input semantics leak while WAITed;
+		 * re-applied on resume, which re-reads. */
+		--no_mapping;
+		--allow_keys;
+#ifdef USE_ON_FLY_SCROLL
+		dont_scroll = FALSE;
+#endif
+		if (edit_cont.phase == EDIT_CONT_NONE || resumed)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    edit_cont.helper = EDIT_HELPER_CTRLR;
+		    edit_cont.reg_literally = 0;
+		    edit_cont.reg_vis_active = vis_active;
+		}
+		return TRUE;
+	    }
+	}
+	LANGMAP_ADJUST(regname, TRUE);
+	if (regname == Ctrl_R || regname == Ctrl_O || regname == Ctrl_P)
+	{
+	    // Get a third key for literal register insertion
+	    literally = regname;
+	    add_to_showcmd_c(literally);
+	}
+    }
+    if (literally != 0)
+    {
+	if (yield_ok)
+	    vim_input_arm_yield();
+	regname = plain_vgetc();
+	{
+	    int yielded_here = yield_ok && !vim_input_take_yield_arm();
+
+	    if (yielded_here
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		--no_mapping;
+		--allow_keys;
+#ifdef USE_ON_FLY_SCROLL
+		dont_scroll = FALSE;
+#endif
+		if (edit_cont.phase == EDIT_CONT_NONE || resumed)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    edit_cont.helper = EDIT_HELPER_CTRLR2;
+		    edit_cont.reg_literally = literally;
+		    edit_cont.reg_vis_active = vis_active;
+		}
+		return TRUE;
+	    }
+	}
 	LANGMAP_ADJUST(regname, TRUE);
     }
     --no_mapping;
@@ -4065,6 +4169,7 @@ ins_reg(void)
     // Disallow starting Visual mode here, would get a weird mode.
     if (!vis_active && VIsual_active)
 	end_visual_mode();
+    return FALSE;
 }
 
 /*

@@ -531,3 +531,108 @@ func Test_insert_yield_ctrl_bsl_fallback()
   call delete('Xexp_ins_bslf_out.txt')
   call delete('.Xexp_ins_bslf_in.txt.swp')
 endfunc
+
+func Test_insert_yield_ctrl_r()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_cr.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_cr_in.txt')
+  call delete('Xexp_ins_cr_out.txt')
+  call delete('.Xexp_ins_cr_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_cr_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  " Yank 'a' so register 0 has content, cursor back to column 1.
+  call term_sendkeys(buf, '"0yl')
+  call TermWait(buf, 200)
+
+  " 'i' suspends at the main wait; CTRL-R alone suspends inside ins_reg.
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, nr2char(18))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+
+  " '0' inserts the register once, then the main wait suspends.
+  call term_sendkeys(buf, '0')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+  call assert_equal(repeat(['EXP COUNTERS no_mapping=0 allow_keys=0'], 3),
+        \ filter(readfile(log), 'v:val =~# "^EXP COUNTERS"'))
+  call WaitForAssert({-> assert_match('aaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  call term_sendkeys(buf, ":w! Xexp_ins_cr_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_cr_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['aaaa'], readfile('Xexp_ins_cr_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_cr_in.txt')
+  call delete('Xexp_ins_cr_out.txt')
+  call delete('.Xexp_ins_cr_in.txt.swp')
+endfunc
+
+func Test_insert_yield_ctrl_r_literal()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_crl.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_crl_in.txt')
+  call delete('Xexp_ins_crl_out.txt')
+  call delete('.Xexp_ins_crl_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_crl_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, '"ayl')
+  call TermWait(buf, 200)
+
+  " CTRL-R CTRL-R takes the literal third-key path, suspending at both
+  " helper reads while carrying the first key across the second WAIT.
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, nr2char(18))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call term_sendkeys(buf, nr2char(18))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+
+  " 'a' inserts register a once, then the main wait suspends.
+  call term_sendkeys(buf, 'a')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 4)})
+  call assert_equal(repeat(['EXP COUNTERS no_mapping=0 allow_keys=0'], 4),
+        \ filter(readfile(log), 'v:val =~# "^EXP COUNTERS"'))
+  call WaitForAssert({-> assert_match('aaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  call term_sendkeys(buf, ":w! Xexp_ins_crl_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_crl_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['aaaa'], readfile('Xexp_ins_crl_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_crl_in.txt')
+  call delete('Xexp_ins_crl_out.txt')
+  call delete('.Xexp_ins_crl_in.txt.swp')
+endfunc
