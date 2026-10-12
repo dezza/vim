@@ -389,3 +389,145 @@ func Test_insert_yield_ignore_across_wait()
   call delete('Xexp_ign_ready.txt')
   call delete('.Xexp_ign_in.txt.swp')
 endfunc
+
+func Test_insert_yield_ctrl_bsl()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_bsl.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_bsl_in.txt')
+  call delete('Xexp_ins_bsl_out.txt')
+  call delete('.Xexp_ins_bsl_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_bsl_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  " 'i' suspends at the main wait; CTRL-\ alone suspends again inside
+  " the suffix helper with its owned no_mapping/allow_keys unwound.
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call assert_match('^EXP WAIT deadline=1$', readfile(log)[0])
+  call term_sendkeys(buf, nr2char(28))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+
+  " CTRL-N completes the suffix once and leaves to Normal mode.
+  call term_sendkeys(buf, nr2char(14))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+  call assert_equal(['EXP INSERT EXEC cmd=105 c=14'],
+        \ filter(readfile(log), 'v:val =~# "^EXP INSERT EXEC"'))
+  call assert_equal(2, len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))
+
+  call term_sendkeys(buf, ":w! Xexp_ins_bsl_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_bsl_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['aaa'], readfile('Xexp_ins_bsl_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_bsl_in.txt')
+  call delete('Xexp_ins_bsl_out.txt')
+  call delete('.Xexp_ins_bsl_in.txt.swp')
+endfunc
+
+func Test_insert_yield_ctrl_g()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_cg.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_cg_in.txt')
+  call delete('Xexp_ins_cg_out.txt')
+  call delete('.Xexp_ins_cg_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_cg_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  " 'i' and the first 'a' each reach the main wait.  CTRL-G then
+  " suspends inside its helper with the main frame held underneath.
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, 'a')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call term_sendkeys(buf, nr2char(7))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+
+  " CTRL-G u starts a new undo block and stays in Insert; then 'x' inserts.
+  call term_sendkeys(buf, 'u')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 4)})
+  call term_sendkeys(buf, 'x')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 5)})
+  call WaitForAssert({-> assert_match('axaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  " The undo boundary leaves the first inserted 'a' intact.
+  call term_sendkeys(buf, 'u')
+  call WaitForAssert({-> assert_match('aaaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, ":w! Xexp_ins_cg_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_cg_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['aaaa'], readfile('Xexp_ins_cg_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_cg_in.txt')
+  call delete('Xexp_ins_cg_out.txt')
+  call delete('.Xexp_ins_cg_in.txt.swp')
+endfunc
+
+" A non-N/G/O key after CTRL-\ is pushed back and reread after the helper
+" suspends.  It must be handled exactly once.
+func Test_insert_yield_ctrl_bsl_fallback()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_bslf.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_bslf_in.txt')
+  call delete('Xexp_ins_bslf_out.txt')
+  call delete('.Xexp_ins_bslf_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_bslf_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, nr2char(28))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call term_sendkeys(buf, 'xy')
+  call WaitForAssert({-> assert_match('xyaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  call term_sendkeys(buf, ":w! Xexp_ins_bslf_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_bslf_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(["\<C-Bslash>xyaaa"], readfile('Xexp_ins_bslf_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_bslf_in.txt')
+  call delete('Xexp_ins_bslf_out.txt')
+  call delete('.Xexp_ins_bslf_in.txt.swp')
+endfunc

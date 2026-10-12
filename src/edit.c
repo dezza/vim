@@ -24,15 +24,16 @@
 static int	compl_busy = FALSE;
 
 /*
- * Suspended main Insert continuation (event-core-pr13): persists the small
- * cross-wait state for the ordinary edit() next-key read.  Entry setup
+ * Suspended main Insert continuation (event-core-pr13/pr14): persists the
+ * small cross-wait state for the ordinary edit() next-key read plus a
+ * helper id when suspended inside a suffix helper (CTRL-\ inline,
+ * ins_ctrl_g; later PRs add CTRL-R/literal/digraph/paste).  Entry setup
  * (InsertEnter, State, Insstart, redo) is held in globals and never
  * re-runs; a resume turn restores the locals below and rejoins at the
  * recorded read, which re-reads because the yielded read consumed
- * nothing.  Helper sub-waits (CTRL-R/CTRL-V/digraph/paste) are later
- * PRs with their own narrow slots; completion establishes no blocking
- * wait.  Saved only into a free slot; a nested suspend during an
- * outstanding one keeps the legacy blocking path elsewhere.
+ * nothing.  Completion establishes no blocking wait.  Saved only into a
+ * free slot; a nested suspend during an outstanding one keeps the
+ * legacy blocking path elsewhere.
  */
 typedef enum
 {
@@ -40,9 +41,17 @@ typedef enum
     EDIT_CONT_MAIN
 } edit_cont_phase_T;
 
+typedef enum
+{
+    EDIT_HELPER_NONE,
+    EDIT_HELPER_CTRLBSL,    // suspended at the CTRL-\ second-key read
+    EDIT_HELPER_CTRLG       // suspended at the ins_ctrl_g() second-key read
+} edit_helper_T;
+
 typedef struct
 {
     edit_cont_phase_T	phase;
+    edit_helper_T	helper;
     int			yield_ok;	// session may yield (entry grant)
     int			cmdchar;
     long		count;
@@ -50,6 +59,7 @@ typedef struct
     int			lastc;
     int			replaceState;
     int			inserted_space;
+    int			line_is_white;
     linenr_T		old_topline;
 #ifdef FEAT_DIFF
     int			old_topfill;
@@ -161,6 +171,13 @@ vim_insert_discard_continuation(void)
     (void)vim_insert_take_resume();
 }
 
+    static void
+insert_helper_completed(void)
+{
+    if (edit_cont.phase != EDIT_CONT_NONE)
+	edit_cont.helper = EDIT_HELPER_NONE;
+}
+
     int
 vim_insert_continuation_active(void)
 {
@@ -195,7 +212,7 @@ static void replace_flush(void);
 static void replace_do_bs(int limit_col);
 static int del_char_after_col(int limit_col);
 static void ins_reg(void);
-static void ins_ctrl_g(void);
+static int ins_ctrl_g(int yield_ok, int resume);
 static void ins_ctrl_hat(void);
 static int  ins_esc(long *count, int cmdchar, int nomove);
 #ifdef FEAT_RIGHTLEFT
@@ -352,6 +369,7 @@ edit(
 	lastc = edit_cont.lastc;
 	replaceState = edit_cont.replaceState;
 	inserted_space = edit_cont.inserted_space;
+	line_is_white = edit_cont.line_is_white;
 	old_topline = edit_cont.old_topline;
 #ifdef FEAT_DIFF
 	old_topfill = edit_cont.old_topfill;
@@ -362,6 +380,18 @@ edit(
 #endif
 	did_resume_insert = TRUE;
 	vim_input_arm_resume();
+	/* The first key is implied by the helper id (read destinations
+	 * are never persisted); rejoin at the recorded read. */
+	if (edit_cont.helper == EDIT_HELPER_CTRLBSL)
+	{
+	    c = Ctrl_BSL;
+	    goto resume_insert_ctrlbsl;
+	}
+	if (edit_cont.helper == EDIT_HELPER_CTRLG)
+	{
+	    c = Ctrl_G;
+	    goto resume_insert_ctrlg;
+	}
 	goto resume_insert_main;
     }
     // Fresh session: consume any entry grant (plain Insert / restart
@@ -869,6 +899,7 @@ resume_insert_main:
 				|| did_resume_insert)
 			{
 			    edit_cont.phase = EDIT_CONT_MAIN;
+			    edit_cont.helper = EDIT_HELPER_NONE;
 			    edit_cont.yield_ok = session_yield_ok;
 			    edit_cont.cmdchar = cmdchar;
 			    edit_cont.count = count;
@@ -876,6 +907,7 @@ resume_insert_main:
 			    edit_cont.lastc = lastc;
 			    edit_cont.replaceState = replaceState;
 			    edit_cont.inserted_space = inserted_space;
+			    edit_cont.line_is_white = line_is_white;
 			    edit_cont.old_topline = old_topline;
 #ifdef FEAT_DIFF
 			    edit_cont.old_topfill = old_topfill;
@@ -1021,11 +1053,53 @@ resume_insert_main:
 	{
 	    // may need to redraw when no more chars available now
 	    ins_redraw(FALSE);
+resume_insert_ctrlbsl:
 	    ++no_mapping;
 	    ++allow_keys;
+	    if (session_yield_ok)
+		vim_input_arm_yield();
 	    c = plain_vgetc();
+	    {
+		int yielded_here = session_yield_ok
+				&& !vim_input_take_yield_arm();
+
+		if (yielded_here
+			&& vim_input_request_is_waiting(
+						    &vim_cur_input_request))
+		{
+		    /* Suspend: unwind only this helper's owned increments
+		     * so no temporary input semantics leak into work the
+		     * outer driver performs while WAITed; re-applied on
+		     * resume. */
+		    --no_mapping;
+		    --allow_keys;
+		    if (edit_cont.phase == EDIT_CONT_NONE
+			    || did_resume_insert)
+		    {
+			edit_cont.phase = EDIT_CONT_MAIN;
+			edit_cont.helper = EDIT_HELPER_CTRLBSL;
+			edit_cont.cmdchar = cmdchar;
+			edit_cont.count = count;
+			edit_cont.nomove = nomove;
+			edit_cont.lastc = lastc;
+			edit_cont.replaceState = replaceState;
+			edit_cont.inserted_space = inserted_space;
+			edit_cont.line_is_white = line_is_white;
+			edit_cont.old_topline = old_topline;
+#ifdef FEAT_DIFF
+			edit_cont.old_topfill = old_topfill;
+#endif
+			edit_cont.ins_just_started = ins_just_started;
+#ifdef FEAT_JOB_CHANNEL
+			edit_cont.cmdchar_todo = cmdchar_todo;
+#endif
+		    }
+		    return FALSE;
+		}
+	    }
 	    --no_mapping;
 	    --allow_keys;
+	    insert_helper_completed();
 	    if (c != Ctrl_N && c != Ctrl_G && c != Ctrl_O)
 	    {
 		// it's something else
@@ -1256,7 +1330,36 @@ doESCkey:
 	    break;
 
 	case Ctrl_G:	// commands starting with CTRL-G
-	    ins_ctrl_g();
+	resume_insert_ctrlg:
+	    if (ins_ctrl_g(session_yield_ok,
+			edit_cont.helper == EDIT_HELPER_CTRLG))
+	    {
+		/* Suspend inside the helper (which unwound its own
+		 * temporaries): persist the main frame with the helper id
+		 * for resume. */
+		if (edit_cont.phase == EDIT_CONT_NONE || did_resume_insert)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    edit_cont.helper = EDIT_HELPER_CTRLG;
+		    edit_cont.cmdchar = cmdchar;
+		    edit_cont.count = count;
+		    edit_cont.nomove = nomove;
+		    edit_cont.lastc = lastc;
+		    edit_cont.replaceState = replaceState;
+		    edit_cont.inserted_space = inserted_space;
+		    edit_cont.line_is_white = line_is_white;
+		    edit_cont.old_topline = old_topline;
+#ifdef FEAT_DIFF
+		    edit_cont.old_topfill = old_topfill;
+#endif
+		    edit_cont.ins_just_started = ins_just_started;
+#ifdef FEAT_JOB_CHANNEL
+		    edit_cont.cmdchar_todo = cmdchar_todo;
+#endif
+		}
+		return FALSE;
+	    }
+	    insert_helper_completed();
 	    break;
 
 	case Ctrl_HAT:	// switch input mode and/or langmap
@@ -3966,14 +4069,17 @@ ins_reg(void)
 
 /*
  * CTRL-G commands in Insert mode.
+ * Returns TRUE when the second-key read suspended; the caller persists
+ * the main frame with the helper id.
  */
-    static void
-ins_ctrl_g(void)
+    static int
+ins_ctrl_g(int yield_ok, int resume)
 {
     int		c;
 
     // Right after CTRL-X the cursor will be after the ruler.
-    setcursor();
+    if (!resume)
+	setcursor();
 
     /*
      * Don't map the second key. This also prevents the mode message to be
@@ -3981,7 +4087,24 @@ ins_ctrl_g(void)
      */
     ++no_mapping;
     ++allow_keys;
+    if (yield_ok)
+	vim_input_arm_yield();
     c = plain_vgetc();
+    {
+	int yielded_here = yield_ok && !vim_input_take_yield_arm();
+
+	if (yielded_here
+		&& vim_input_request_is_waiting(&vim_cur_input_request))
+	{
+	    /* Suspend: unwind only this helper's owned increments so no
+	     * temporary input semantics leak while WAITed; re-applied
+	     * on resume, which re-reads (the yielded read consumed
+	     * nothing). */
+	    --no_mapping;
+	    --allow_keys;
+	    return TRUE;
+	}
+    }
     --no_mapping;
     --allow_keys;
     switch (c)
@@ -4022,6 +4145,7 @@ ins_ctrl_g(void)
 	// Unknown CTRL-G command, reserved for future expansion.
 	default:  vim_beep(BO_CTRLG);
     }
+    return FALSE;
 }
 
 /*
