@@ -47,7 +47,10 @@ typedef enum
     EDIT_HELPER_CTRLBSL,    // suspended at the CTRL-\ second-key read
     EDIT_HELPER_CTRLG,      // suspended at the ins_ctrl_g() second-key read
     EDIT_HELPER_CTRLR,      // suspended at the ins_reg() register-name read
-    EDIT_HELPER_CTRLR2      // suspended at the ins_reg() literal third-key read
+    EDIT_HELPER_CTRLR2,     // suspended at the ins_reg() literal third-key read
+    EDIT_HELPER_CTRLV,      // suspended in the get_literal() digit loop
+    EDIT_HELPER_DIGRAPH,    // suspended at the ins_digraph() first-key read
+    EDIT_HELPER_DIGRAPH2    // suspended at the ins_digraph() second-key read
 } edit_helper_T;
 
 typedef struct
@@ -57,6 +60,15 @@ typedef struct
     int			yield_ok;	// session may yield (entry grant)
     int			reg_literally;	// CTRLR2 only: first key
     int			reg_vis_active;	// CTRLR/CTRLR2: VIsual snapshot
+    int			lit_cc;		// CTRLV only: digit accumulator
+    int			lit_i;		// CTRLV only: digit count
+    int			lit_hex;	// CTRLV only: hex mode
+    int			lit_octal;	// CTRLV only: octal mode
+    int			lit_unicode;	// CTRLV only: unicode mode char
+    int			lit_noReduce;	// CTRLV only: noReduceKeys parameter
+    int			lit_did_putchar;// CTRLV only: echo state
+    int			dig_c;		// DIGRAPH2 only: first key
+    int			dig_did_putchar;// DIGRAPH/DIGRAPH2: echo state
     int			cmdchar;
     long		count;
     int			nomove;
@@ -202,7 +214,7 @@ vim_insert_resume_turn(void)
 }
 
 
-static void ins_ctrl_v(void);
+static int ins_ctrl_v(int resumed, int yield_ok);
 static void insert_special(int, int, int);
 static void redo_literal(int c);
 static void start_arrow_common(pos_T *end_insert_pos, int change);
@@ -246,7 +258,7 @@ static void ins_drop(void);
 #endif
 static int  ins_tab(void);
 #ifdef FEAT_DIGRAPHS
-static int  ins_digraph(void);
+static int  ins_digraph(int resumed, int yield_ok);
 #endif
 static int  ins_ctrl_ey(int tc);
 #if defined(FEAT_EVAL)
@@ -402,6 +414,19 @@ edit(
 	    c = Ctrl_R;
 	    goto resume_insert_ctrlr;
 	}
+	if (edit_cont.helper == EDIT_HELPER_CTRLV)
+	{
+	    c = Ctrl_V;
+	    goto resume_insert_ctrlv;
+	}
+#ifdef FEAT_DIGRAPHS
+	if (edit_cont.helper == EDIT_HELPER_DIGRAPH
+		|| edit_cont.helper == EDIT_HELPER_DIGRAPH2)
+	{
+	    c = Ctrl_K;
+	    goto resume_insert_digraph;
+	}
+#endif
 	goto resume_insert_main;
     }
     // Fresh session: consume any entry grant (plain Insert / restart
@@ -1139,7 +1164,34 @@ resume_insert_ctrlbsl:
 	    goto docomplete;
 	if (c == Ctrl_V || c == Ctrl_Q)
 	{
-	    ins_ctrl_v();
+	resume_insert_ctrlv:
+	    if (ins_ctrl_v(did_resume_insert, session_yield_ok))
+	    {
+		/* Suspend inside the helper (which recorded its parser
+		 * state and unwound its temporaries): persist the main frame
+		 * for resume. */
+		if (edit_cont.phase == EDIT_CONT_NONE || did_resume_insert)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    edit_cont.cmdchar = cmdchar;
+		    edit_cont.count = count;
+		    edit_cont.nomove = nomove;
+		    edit_cont.lastc = lastc;
+		    edit_cont.replaceState = replaceState;
+		    edit_cont.inserted_space = inserted_space;
+		    edit_cont.line_is_white = line_is_white;
+		    edit_cont.old_topline = old_topline;
+#ifdef FEAT_DIFF
+		    edit_cont.old_topfill = old_topfill;
+#endif
+		    edit_cont.ins_just_started = ins_just_started;
+#ifdef FEAT_JOB_CHANNEL
+		    edit_cont.cmdchar_todo = cmdchar_todo;
+#endif
+		}
+		return FALSE;
+	    }
+	    insert_helper_completed();
 	    c = Ctrl_V;	// pretend CTRL-V is last typed character
 	    continue;
 	}
@@ -1772,7 +1824,35 @@ resume_insert_ctrlr:
 		break;
 	    }
 #ifdef FEAT_DIGRAPHS
-	    c = ins_digraph();
+	resume_insert_digraph:
+	    c = ins_digraph(did_resume_insert, session_yield_ok);
+	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		/* Suspend inside the helper (which unwound its own
+		 * temporaries and recorded its read site): persist the main
+		 * frame for resume. */
+		if (edit_cont.phase == EDIT_CONT_NONE || did_resume_insert)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    edit_cont.cmdchar = cmdchar;
+		    edit_cont.count = count;
+		    edit_cont.nomove = nomove;
+		    edit_cont.lastc = lastc;
+		    edit_cont.replaceState = replaceState;
+		    edit_cont.inserted_space = inserted_space;
+		    edit_cont.line_is_white = line_is_white;
+		    edit_cont.old_topline = old_topline;
+# ifdef FEAT_DIFF
+		    edit_cont.old_topfill = old_topfill;
+# endif
+		    edit_cont.ins_just_started = ins_just_started;
+# ifdef FEAT_JOB_CHANNEL
+		    edit_cont.cmdchar_todo = cmdchar_todo;
+# endif
+		}
+		return FALSE;
+	    }
+	    insert_helper_completed();
 	    if (c == NUL)
 		break;
 #endif
@@ -2115,27 +2195,39 @@ ins_redraw(int ready)	    // not busy with something
 /*
  * Handle a CTRL-V or CTRL-Q typed in Insert mode.
  */
-    static void
-ins_ctrl_v(void)
+    static int
+ins_ctrl_v(int resumed, int yield_ok)
 {
     int		c;
     int		did_putchar = FALSE;
 
-    // may need to redraw when no more chars available now
-    ins_redraw(FALSE);
-
-    if (redrawing() && !char_avail())
+    if (resumed && edit_cont.helper == EDIT_HELPER_CTRLV)
     {
-	edit_putchar('^', TRUE);
-	did_putchar = TRUE;
+	// The echo prologue and redo/showcmd appends already ran.
+	did_putchar = edit_cont.lit_did_putchar;
     }
-    AppendToRedobuff((char_u *)CTRL_V_STR);	// CTRL-V
+    else
+    {
+	// may need to redraw when no more chars available now
+	ins_redraw(FALSE);
 
-    add_to_showcmd_c(Ctrl_V);
+	if (redrawing() && !char_avail())
+	{
+	    edit_putchar('^', TRUE);
+	    did_putchar = TRUE;
+	}
+	AppendToRedobuff((char_u *)CTRL_V_STR);	// CTRL-V
+
+	add_to_showcmd_c(Ctrl_V);
+    }
+    if (edit_cont.phase == EDIT_CONT_NONE || resumed)
+	edit_cont.lit_did_putchar = did_putchar;
 
     // Do not change any modifyOtherKeys ESC sequence to a normal key for
     // CTRL-SHIFT-V.
-    c = get_literal(mod_mask & MOD_MASK_SHIFT);
+    c = get_literal(mod_mask & MOD_MASK_SHIFT, resumed, yield_ok);
+    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	return TRUE;
     if (did_putchar)
 	// when the line fits in 'columns' the '^' is at the start of the next
 	// line and will not removed by the redraw
@@ -2147,6 +2239,7 @@ ins_ctrl_v(void)
     revins_chars++;
     revins_legal++;
 #endif
+    return FALSE;
 }
 
 /*
@@ -2433,9 +2526,11 @@ del_char_after_col(int limit_col UNUSED)
  * For Unicode a character > 255 may be returned.
  * If "noReduceKeys" is TRUE do not change any modifyOtherKeys ESC sequence
  * into a normal key, return ESC.
+ * Insert callers pass the matching helper continuation and yield grant;
+ * cmdline and Normal callers use a blocking read.
  */
     int
-get_literal(int noReduceKeys)
+get_literal(int noReduceKeys, int resumed, int yield_ok)
 {
     int		cc;
     int		nc;
@@ -2443,9 +2538,22 @@ get_literal(int noReduceKeys)
     int		hex = FALSE;
     int		octal = FALSE;
     int		unicode = 0;
+    int		may_yield_here;
 
     if (got_int)
 	return Ctrl_C;
+
+    if (resumed && edit_cont.helper == EDIT_HELPER_CTRLV)
+    {
+	/* Restore the digit parser; temporary input policy below is
+	 * re-applied after its unwind at WAIT. */
+	cc = edit_cont.lit_cc;
+	i = edit_cont.lit_i;
+	hex = edit_cont.lit_hex;
+	octal = edit_cont.lit_octal;
+	unicode = edit_cont.lit_unicode;
+	noReduceKeys = edit_cont.lit_noReduce;
+    }
 
 #ifdef FEAT_GUI
     /*
@@ -2465,11 +2573,53 @@ get_literal(int noReduceKeys)
     dont_scroll = TRUE;		// disallow scrolling here
 #endif
     ++no_mapping;		// don't map the next key hits
-    cc = 0;
-    i = 0;
+    if (!(resumed && edit_cont.helper == EDIT_HELPER_CTRLV))
+    {
+	cc = 0;
+	i = 0;
+    }
+    may_yield_here = (State & MODE_INSERT) != 0 && yield_ok;
     for (;;)
     {
+	if (may_yield_here)
+	    vim_input_arm_yield();
 	nc = plain_vgetc();
+	{
+	    int yielded_here = may_yield_here
+			    && !vim_input_take_yield_arm();
+
+	    if (yielded_here
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		/* Suspend at any digit iteration: unwind only this
+		 * helper's owned temporaries; restore the parser state on
+		 * the next turn. */
+		--no_mapping;
+#ifdef FEAT_GUI
+		if (gui.in_use)
+		{
+		    --allow_keys;
+		    if (noReduceKeys)
+			--no_reduce_keys;
+		}
+#endif
+#ifdef USE_ON_FLY_SCROLL
+		dont_scroll = FALSE;
+#endif
+		if (edit_cont.phase == EDIT_CONT_NONE || resumed)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    edit_cont.helper = EDIT_HELPER_CTRLV;
+		    edit_cont.lit_cc = cc;
+		    edit_cont.lit_i = i;
+		    edit_cont.lit_hex = hex;
+		    edit_cont.lit_octal = octal;
+		    edit_cont.lit_unicode = unicode;
+		    edit_cont.lit_noReduce = noReduceKeys;
+		}
+		return NUL;
+	    }
+	}
 	if ((nc == ESC || nc == CSI) && !noReduceKeys)
 	    nc = decodeModifyOtherKeys(nc);
 
@@ -5924,52 +6074,92 @@ ins_eol(int c)
 
 #ifdef FEAT_DIGRAPHS
 /*
- * Handle digraph in insert mode.
- * Returns character still to be inserted, or NUL when nothing remaining to be
- * done.
+ * Handle digraph in Insert mode.
+ * Returns the character still to be inserted, or NUL when no character
+ * remains (including a suspended read, which the caller detects).
  */
     static int
-ins_digraph(void)
+ins_digraph(int resumed, int yield_ok)
 {
     int	    c;
     int	    cc;
     int	    did_putchar = FALSE;
 
-    pc_status = PC_STATUS_UNSET;
-    if (redrawing() && !char_avail())
+    if (resumed && (edit_cont.helper == EDIT_HELPER_DIGRAPH
+		    || edit_cont.helper == EDIT_HELPER_DIGRAPH2))
     {
-	// may need to redraw when no more chars available now
-	ins_redraw(FALSE);
+	/* Restore the echo state; the redraw/showcmd prologue already
+	 * ran on the first helper entry. */
+	did_putchar = edit_cont.dig_did_putchar;
+    }
+    else
+    {
+	pc_status = PC_STATUS_UNSET;
+	if (redrawing() && !char_avail())
+	{
+	    // may need to redraw when no more chars available now
+	    ins_redraw(FALSE);
 
-	edit_putchar('?', TRUE);
-	did_putchar = TRUE;
-	add_to_showcmd_c(Ctrl_K);
+	    edit_putchar('?', TRUE);
+	    did_putchar = TRUE;
+	    add_to_showcmd_c(Ctrl_K);
+	}
     }
 
 # ifdef USE_ON_FLY_SCROLL
     dont_scroll = TRUE;		// disallow scrolling here
 # endif
 
-    // don't map the digraph chars. This also prevents the
-    // mode message to be deleted when ESC is hit
-    ++no_mapping;
-    ++allow_keys;
-    c = plain_vgetc();
-    --no_mapping;
-    --allow_keys;
-    if (did_putchar)
-	// when the line fits in 'columns' the '?' is at the start of the next
-	// line and will not be removed by the redraw
-	edit_unputchar();
+    if (!resumed || edit_cont.helper != EDIT_HELPER_DIGRAPH2)
+    {
+	// Don't map the digraph chars. This also prevents the mode message
+	// from being deleted when ESC is hit.
+	++no_mapping;
+	++allow_keys;
+	if (yield_ok)
+	    vim_input_arm_yield();
+	c = plain_vgetc();
+	{
+	    int yielded_here = yield_ok && !vim_input_take_yield_arm();
 
-    if (IS_SPECIAL(c) || mod_mask)	    // special key
-    {
-	clear_showcmd();
-	insert_special(c, TRUE, FALSE);
-	return NUL;
-    }
-    if (c != ESC)
-    {
+	    if (yielded_here
+		    && vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		/* Suspend: unwind only this helper's owned temporaries;
+		 * resume re-reads the first key. */
+		--no_mapping;
+		--allow_keys;
+# ifdef USE_ON_FLY_SCROLL
+		dont_scroll = FALSE;
+# endif
+		if (edit_cont.phase == EDIT_CONT_NONE || resumed)
+		{
+		    edit_cont.phase = EDIT_CONT_MAIN;
+		    edit_cont.helper = EDIT_HELPER_DIGRAPH;
+		    edit_cont.dig_c = 0;
+		    edit_cont.dig_did_putchar = did_putchar;
+		}
+		return NUL;
+	    }
+	}
+	--no_mapping;
+	--allow_keys;
+	if (did_putchar)
+	    // when the line fits in 'columns' the '?' is at the start of the next
+	    // line and will not be removed by the redraw
+	    edit_unputchar();
+
+	if (IS_SPECIAL(c) || mod_mask)	    // special key
+	{
+	    clear_showcmd();
+	    insert_special(c, TRUE, FALSE);
+	    return NUL;
+	}
+	if (c == ESC)
+	{
+	    clear_showcmd();
+	    return NUL;
+	}
 	did_putchar = FALSE;
 	if (redrawing() && !char_avail())
 	{
@@ -5984,22 +6174,48 @@ ins_digraph(void)
 	    }
 	    add_to_showcmd_c(c);
 	}
-	++no_mapping;
-	++allow_keys;
-	cc = plain_vgetc();
-	--no_mapping;
-	--allow_keys;
-	if (did_putchar)
-	    // when the line fits in 'columns' the '?' is at the start of the
-	    // next line and will not be removed by a redraw
-	    edit_unputchar();
-	if (cc != ESC)
+    }
+    else
+	c = edit_cont.dig_c;
+
+    ++no_mapping;
+    ++allow_keys;
+    if (yield_ok)
+	vim_input_arm_yield();
+    cc = plain_vgetc();
+    {
+	int yielded_here = yield_ok && !vim_input_take_yield_arm();
+
+	if (yielded_here
+		&& vim_input_request_is_waiting(&vim_cur_input_request))
 	{
-	    AppendToRedobuff((char_u *)CTRL_V_STR);
-	    c = digraph_get(c, cc, TRUE);
-	    clear_showcmd();
-	    return c;
+	    --no_mapping;
+	    --allow_keys;
+# ifdef USE_ON_FLY_SCROLL
+	    dont_scroll = FALSE;
+# endif
+	    if (edit_cont.phase == EDIT_CONT_NONE || resumed)
+	    {
+		edit_cont.phase = EDIT_CONT_MAIN;
+		edit_cont.helper = EDIT_HELPER_DIGRAPH2;
+		edit_cont.dig_c = c;
+		edit_cont.dig_did_putchar = did_putchar;
+	    }
+	    return NUL;
 	}
+    }
+    --no_mapping;
+    --allow_keys;
+    if (did_putchar)
+	// when the line fits in 'columns' the '?' is at the start of the
+	// next line and will not be removed by a redraw
+	edit_unputchar();
+    if (cc != ESC)
+    {
+	AppendToRedobuff((char_u *)CTRL_V_STR);
+	c = digraph_get(c, cc, TRUE);
+	clear_showcmd();
+	return c;
     }
     clear_showcmd();
     return NUL;

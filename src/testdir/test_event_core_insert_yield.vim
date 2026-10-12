@@ -636,3 +636,149 @@ func Test_insert_yield_ctrl_r_literal()
   call delete('Xexp_ins_crl_out.txt')
   call delete('.Xexp_ins_crl_in.txt.swp')
 endfunc
+
+func Test_insert_yield_ctrl_v_digits()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_cv.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_cv_in.txt')
+  call delete('Xexp_ins_cv_out.txt')
+  call delete('.Xexp_ins_cv_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_cv_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  " CTRL-V alone suspends inside the literal parser with an empty accumulator.
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, nr2char(22))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+
+  " '1' resumes with a partial number (i=1, cc=1), then suspends again.
+  call term_sendkeys(buf, '1')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+
+  " '00' completes 100 = 'd', inserts once, and reaches the main wait.
+  call term_sendkeys(buf, '00')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 4)})
+  call WaitForAssert({-> assert_match('daaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  call term_sendkeys(buf, ":w! Xexp_ins_cv_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_cv_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['daaa'], readfile('Xexp_ins_cv_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_cv_in.txt')
+  call delete('Xexp_ins_cv_out.txt')
+  call delete('.Xexp_ins_cv_in.txt.swp')
+endfunc
+
+func Test_insert_yield_digraph()
+  CheckFeature digraphs
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_dg.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_dg_in.txt')
+  call delete('Xexp_ins_dg_out.txt')
+  call delete('.Xexp_ins_dg_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_dg_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  " CTRL-K alone suspends at the first digraph read.
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, nr2char(11))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+
+  " 'a' is carried across the second suspend; 'e' completes ae -> æ.
+  call term_sendkeys(buf, 'a')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+  call term_sendkeys(buf, 'e')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 4)})
+  call WaitForAssert({-> assert_match('æaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  call term_sendkeys(buf, ":w! Xexp_ins_dg_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_dg_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['æaaa'], readfile('Xexp_ins_dg_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_dg_in.txt')
+  call delete('Xexp_ins_dg_out.txt')
+  call delete('.Xexp_ins_dg_in.txt.swp')
+endfunc
+
+" A second CTRL-V parser starts from zero even when typed ahead after the
+" first parser finishes in a resumed turn.
+func Test_insert_yield_ctrl_v_twice()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ins_cv2.log'
+  call delete(log)
+  call writefile(['aaa'], 'Xexp_ins_cv2_in.txt')
+  call delete('Xexp_ins_cv2_out.txt')
+  call delete('.Xexp_ins_cv2_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n Xexp_ins_cv2_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(readfile(log)) > 0)})
+  call term_sendkeys(buf, nr2char(22))
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 2)})
+  call term_sendkeys(buf, '1')
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP WAIT"')) == 3)})
+
+  " Finish 100 ('d'), then start a fresh parser for 065 ('A').
+  call term_sendkeys(buf, '00' .. nr2char(22) .. '065')
+  call WaitForAssert({-> assert_match('dAaaa', term_getline(buf, 1))})
+
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_true(len(filter(readfile(log),
+        \ 'v:val =~# "^EXP INSERT EXEC"')) == 1)})
+
+  call term_sendkeys(buf, ":w! Xexp_ins_cv2_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ins_cv2_out.txt'))})
+  call StopVimInTerminal(buf)
+  call assert_equal(['dAaaa'], readfile('Xexp_ins_cv2_out.txt'))
+
+  only!
+  call delete(log)
+  call delete('Xexp_ins_cv2_in.txt')
+  call delete('Xexp_ins_cv2_out.txt')
+  call delete('.Xexp_ins_cv2_in.txt.swp')
+endfunc

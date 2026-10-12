@@ -2612,7 +2612,7 @@ getcmdline_int(
 		    // Get next (two) character(s).  Do not change any
 		    // modifyOtherKeys ESC sequence to a normal key for
 		    // CTRL-SHIFT-V.
-		    c = get_literal(mod_mask & MOD_MASK_SHIFT);
+		    c = get_literal(mod_mask & MOD_MASK_SHIFT, FALSE, FALSE);
 
 		    do_abbr = FALSE;	    // don't do abbreviation now
 		    extra_char = NUL;

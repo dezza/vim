@@ -5957,7 +5957,7 @@ nv_replace(cmdarg_T *cap)
     if (cap->nchar == Ctrl_V || cap->nchar == Ctrl_Q)
     {
 	had_ctrl_v = Ctrl_V;
-	cap->nchar = get_literal(FALSE);
+	cap->nchar = get_literal(FALSE, FALSE, FALSE);
 	// Literal input is blocking but still runs timer/channel callbacks.
 	// Recheck before choosing Visual versus plain replacement semantics.
 	if (!visual_commit_check(cap))
@@ -6253,7 +6253,7 @@ nv_vreplace(cmdarg_T *cap)
     {
 	if (cap->extra_char == Ctrl_V || cap->extra_char == Ctrl_Q)
 	    // get another character
-	    cap->extra_char = get_literal(FALSE);
+	    cap->extra_char = get_literal(FALSE, FALSE, FALSE);
 	if (cap->extra_char < ' ')
 	    // Prefix a control character with CTRL-V to avoid it being used as
 	    // a command.

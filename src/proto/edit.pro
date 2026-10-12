@@ -21,7 +21,7 @@ void display_dollar(colnr_T col_arg);
 void undisplay_dollar(void);
 void truncate_spaces(char_u *line, size_t len);
 void backspace_until_column(int col);
-int get_literal(int noReduceKeys);
+int get_literal(int noReduceKeys, int resumed, int yield_ok);
 void insertchar(int c, int flags, int second_indent);
 void start_arrow(pos_T *end_insert_pos);
 int stop_arrow(void);
