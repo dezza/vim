@@ -115,7 +115,7 @@ The test tree was the repaired cumulative Luna tree, not a historical milestone 
 | `vimdev test_event_core_insert_yield` | Passed, 29 tests, including R1, R2, and synchronous CTRL-O restart. |
 | `vimdev test_input test_mapping test_edit test_digraph test_paste test_cmdline` | Passed.  Reported skips: `Test_cd_bslash_completion_windows()` (Windows-only), `Test_redrawtabpanel_error()` (tabpanel feature present). |
 | `vimdev mk -B run_event_core_test` | Passed.  The forced target executed `./event_core_test`; it caught the missing-record cleanup defect before its fix. |
-| `vimdev pre` | Passed after the final B5 changes.  The non-terminal harness emitted `vimcmd` fallback and TTY warnings; no check failed. |
+| `vimdev pre` | Passed after the CTRL-O fix.  The non-terminal harness emitted `vimcmd` fallback and TTY warnings; no check failed. |
 | `git show --check` on all three source corrective commits | Passed. |
 
 The R1, R2, and CTRL-O tests were each run red before their respective fixes and green after.  Focused filters were temporarily inserted into `src/testdir/runtest.vim` because this vimdev wrapper did not pass `TEST_FILTER` through; those temporary edits were reverted.  Full Normal, Insert, input/mapping/edit/digraph/paste/Cmdline, forced event-core unit, and preflight checks were rerun on the final tree.  The non-forced `vimdev mk run_event_core_test` invocation did not execute the unit binary in this mirror; the `-B` invocation did and is the recorded unit result.
