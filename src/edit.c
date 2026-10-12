@@ -12,6 +12,7 @@
  */
 
 #include "vim.h"
+#include "event_input.h"
 
 #define BACKSPACE_CHAR		    1
 #define BACKSPACE_WORD		    2
@@ -21,6 +22,163 @@
 // Set when doing something for completion that may call edit() recursively,
 // which is not allowed.
 static int	compl_busy = FALSE;
+
+/*
+ * Suspended main Insert continuation (event-core-pr13): persists the small
+ * cross-wait state for the ordinary edit() next-key read.  Entry setup
+ * (InsertEnter, State, Insstart, redo) is held in globals and never
+ * re-runs; a resume turn restores the locals below and rejoins at the
+ * recorded read, which re-reads because the yielded read consumed
+ * nothing.  Helper sub-waits (CTRL-R/CTRL-V/digraph/paste) are later
+ * PRs with their own narrow slots; completion establishes no blocking
+ * wait.  Saved only into a free slot; a nested suspend during an
+ * outstanding one keeps the legacy blocking path elsewhere.
+ */
+typedef enum
+{
+    EDIT_CONT_NONE,
+    EDIT_CONT_MAIN
+} edit_cont_phase_T;
+
+typedef struct
+{
+    edit_cont_phase_T	phase;
+    int			yield_ok;	// session may yield (entry grant)
+    int			cmdchar;
+    long		count;
+    int			nomove;
+    int			lastc;
+    int			replaceState;
+    int			inserted_space;
+    linenr_T		old_topline;
+#ifdef FEAT_DIFF
+    int			old_topfill;
+#endif
+    int			ins_just_started;
+#ifdef FEAT_JOB_CHANNEL
+    int			cmdchar_todo;
+#endif
+    // Caller epilogue owned by the abandoned Normal frame, snapshotted
+    // at entry (session-constant): applied once at Insert completion by
+    // the driver.  Only meaningful for granted entries (plain Insert
+    // with no pending operator/register/visual); operator/visual
+    // entries stay legacy-synchronous and run the legacy epilogue.
+    int			caller_restart_save;
+    int			caller_cmdchar;
+    long		caller_opcount;
+    int			caller_restart;	// session re-entered via tail
+} edit_cont_T;
+
+static edit_cont_T edit_cont = {EDIT_CONT_NONE};
+static int edit_resume_armed = FALSE;
+// One-shot yield permission for the next fresh edit() session, granted
+// only by entries whose post-edit work is transferred (plain Insert)
+// or trivial (restart tail).  Operator/visual entries (op_insert,
+// op_change, visual paste) never receive one and keep legacy blocking
+// reads with their caller frames intact.  Consumed into a session flag
+// at edit() entry, so a stale grant can never leak into another call.
+static int insert_allow_once = FALSE;
+
+    void
+vim_insert_allow_yield_once(void)
+{
+    insert_allow_once = TRUE;
+}
+
+    static int
+insert_take_allow_once(void)
+{
+    int allowed = insert_allow_once;
+
+    insert_allow_once = FALSE;
+    return allowed;
+}
+
+/*
+ * Snapshot the abandoned caller epilogue at session entry (granted
+ * entries only).  Values are session-constant; re-suspends must not
+ * overwrite them (edit() itself never sees them).
+ */
+    void
+vim_insert_mark_restart(void)
+{
+    edit_cont.caller_restart = TRUE;
+}
+
+    int
+vim_insert_caller_restart_save(void)
+{
+    return edit_cont.caller_restart_save;
+}
+
+    int
+vim_insert_caller_cmdchar(void)
+{
+    return edit_cont.caller_cmdchar;
+}
+
+    long
+vim_insert_caller_opcount(void)
+{
+    return edit_cont.caller_opcount;
+}
+
+    int
+vim_insert_caller_is_restart(void)
+{
+    return edit_cont.caller_restart;
+}
+
+    void
+vim_insert_save_caller(int restart_save, int cmdchar, long opcount,
+								int is_restart)
+{
+    edit_cont.caller_restart_save = restart_save;
+    edit_cont.caller_cmdchar = cmdchar;
+    edit_cont.caller_opcount = opcount;
+    edit_cont.caller_restart = is_restart;
+}
+
+    void
+vim_insert_arm_resume(void)
+{
+    edit_resume_armed = TRUE;
+}
+
+    int
+vim_insert_take_resume(void)
+{
+    int armed = edit_resume_armed;
+
+    edit_resume_armed = FALSE;
+    return armed;
+}
+
+    void
+vim_insert_discard_continuation(void)
+{
+    edit_cont.phase = EDIT_CONT_NONE;
+    (void)vim_insert_take_resume();
+}
+
+    int
+vim_insert_continuation_active(void)
+{
+    return edit_cont.phase != EDIT_CONT_NONE;
+}
+
+/*
+ * Driver resume entry for a suspended main Insert wait: re-enter edit()
+ * with the saved session; edit() itself detects the armed resume, skips
+ * entry setup and rejoins at the recorded read.  Returns the edit()
+ * result (meaningful only when the input request is no longer waiting).
+ */
+    int
+vim_insert_resume_turn(void)
+{
+    vim_insert_arm_resume();
+    return edit(edit_cont.cmdchar, FALSE, edit_cont.count);
+}
 
 
 static void ins_ctrl_v(void);
@@ -171,6 +329,45 @@ edit(
     int		cursor_line_was_concealed;
 #endif
     int		ins_just_started = TRUE;
+    int		did_resume_insert = FALSE;
+    // This session may yield only with an entry grant (plain Insert /
+    // restart tail).  Operator/visual entries keep legacy blocking
+    // reads; the one-shot is consumed here so a stale grant can never
+    // leak into another call.  A resume restores the recorded grant.
+    int		session_yield_ok = FALSE;
+
+    if (vim_insert_take_resume() && edit_cont.phase != EDIT_CONT_NONE)
+    {
+	session_yield_ok = edit_cont.yield_ok;
+	/* Resume turn: entry setup (autocmds, State, Insstart, redo) was
+	 * applied before the yield and is still held in globals.  Restore
+	 * the wait-site locals and rejoin at the recorded read; the
+	 * yielded read consumed nothing, so the next key is re-read
+	 * below.  The input-level resume token is armed here so the
+	 * first vgetorpeek() restores (not refuses) the suspended
+	 * logical request. */
+	cmdchar = edit_cont.cmdchar;
+	count = edit_cont.count;
+	nomove = edit_cont.nomove;
+	lastc = edit_cont.lastc;
+	replaceState = edit_cont.replaceState;
+	inserted_space = edit_cont.inserted_space;
+	old_topline = edit_cont.old_topline;
+#ifdef FEAT_DIFF
+	old_topfill = edit_cont.old_topfill;
+#endif
+	ins_just_started = edit_cont.ins_just_started;
+#ifdef FEAT_JOB_CHANNEL
+	cmdchar_todo = edit_cont.cmdchar_todo;
+#endif
+	did_resume_insert = TRUE;
+	vim_input_arm_resume();
+	goto resume_insert_main;
+    }
+    // Fresh session: consume any entry grant (plain Insert / restart
+    // tail) into the session flag; this also clears a stale grant so it
+    // can never leak into an ungranted call.
+    session_yield_ok = insert_take_allow_once();
 
     // Remember whether editing was restarted after CTRL-O.
     did_restart_edit = restart_edit;
@@ -648,7 +845,49 @@ edit(
 
 	    do
 	    {
+resume_insert_main:
+		// Yield only with a session grant (plain Insert / restart
+		// tail); operator/visual entries keep legacy blocking
+		// reads here, exactly as before resumability.
+		if (session_yield_ok)
+		    vim_input_arm_yield();
 		c = safe_vgetc();
+		{
+		    int yielded_here = session_yield_ok
+					    && !vim_input_take_yield_arm();
+
+		    if (yielded_here
+			    && vim_input_request_is_waiting(
+						    &vim_cur_input_request))
+		    {
+			/* Suspend: per-iteration prelude above already ran
+			 * and its effects are held; persist the cross-wait
+			 * locals for resume.  Saved only into a free slot;
+			 * a nested suspend during an outstanding one keeps
+			 * the legacy blocking path elsewhere. */
+			if (edit_cont.phase == EDIT_CONT_NONE
+				|| did_resume_insert)
+			{
+			    edit_cont.phase = EDIT_CONT_MAIN;
+			    edit_cont.yield_ok = session_yield_ok;
+			    edit_cont.cmdchar = cmdchar;
+			    edit_cont.count = count;
+			    edit_cont.nomove = nomove;
+			    edit_cont.lastc = lastc;
+			    edit_cont.replaceState = replaceState;
+			    edit_cont.inserted_space = inserted_space;
+			    edit_cont.old_topline = old_topline;
+#ifdef FEAT_DIFF
+			    edit_cont.old_topfill = old_topfill;
+#endif
+			    edit_cont.ins_just_started = ins_just_started;
+#ifdef FEAT_JOB_CHANNEL
+			    edit_cont.cmdchar_todo = cmdchar_todo;
+#endif
+			}
+			return FALSE;
+		    }
+		}
 
 		if (stop_insert_mode
 #ifdef FEAT_TERMINAL
@@ -931,6 +1170,16 @@ doESCkey:
 		// and the TextChangedI autocommand has been triggered.
 		if (!char_avail() && curbuf->b_last_changedtick_i == CHANGEDTICK(curbuf))
 		    curbuf->b_last_changedtick = CHANGEDTICK(curbuf);
+		/* A resumed invocation ends here: release the slot so the
+		 * next suspend saves fresh state.  Fresh completions never
+		 * clear another suspension (only the resumer clears, and
+		 * only its own). */
+		if (did_resume_insert)
+		{
+		    vim_exp_logf("EXP INSERT EXEC cmd=%d c=%d",
+							cmdchar, c);
+		    edit_cont.phase = EDIT_CONT_NONE;
+		}
 		return (c == Ctrl_O);
 	    }
 	    continue;

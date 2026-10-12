@@ -136,6 +136,7 @@ NEW_TESTS = \
 	test_escaped_glob \
 	test_eval_stuff \
 	test_event_core_normal_yield \
+	test_event_core_insert_yield \
 	test_ex_equal \
 	test_ex_mode \
 	test_ex_undo \
@@ -435,6 +436,7 @@ NEW_TESTS_RES = \
 	test_escaped_glob.res \
 	test_eval_stuff.res \
 	test_event_core_normal_yield.res \
+	test_event_core_insert_yield.res \
 	test_excmd.res \
 	test_exec_while_if.res \
 	test_execute_func.res \

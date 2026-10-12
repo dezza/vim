@@ -1430,6 +1430,7 @@ vim_editor_cancel_continuation(vim_editor_driver_T *driver)
     driver->resuming = FALSE;
     vim_input_abandon_suspended();
     vim_normal_discard_continuation();
+    vim_insert_discard_continuation();
     clearop(&driver->oa);
     finish_op = FALSE;
     vim_exp_logf("EXP ABANDON");
@@ -1448,6 +1449,31 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 	 * suspension they inherit (error unwind, dropped resumption) so
 	 * a half-held logical request can never refuse all further
 	 * input. */
+	if (driver->resuming && vim_insert_continuation_active())
+	{
+	    int edit_retval;
+
+	    // Insert owns its resumed turns until the edit() session completes.
+	    driver->resuming = FALSE;
+	    edit_retval = vim_insert_resume_turn();
+	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		driver->wait_deadline = vim_cur_input_request.deadline;
+		(void)vim_insert_take_resume();
+		return VIM_EDITOR_WAIT;
+	    }
+	    vim_normal_insert_exit_epilogue(&driver->oa, edit_retval);
+	    if (vim_input_request_is_waiting(&vim_cur_input_request))
+	    {
+		driver->wait_deadline = vim_cur_input_request.deadline;
+		(void)vim_normal_take_resume();
+		(void)vim_insert_take_resume();
+		return VIM_EDITOR_WAIT;
+	    }
+	    (void)vim_normal_take_resume();
+	    (void)vim_insert_take_resume();
+	    return VIM_EDITOR_CONTINUE;
+	}
 	if (driver->resuming)
 	{
 	    if (vim_normal_resume_validate(&driver->oa))
@@ -1476,6 +1502,7 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		    driver->wait_deadline =
 			    vim_cur_input_request.deadline;
 		    (void)vim_normal_take_resume();
+		    (void)vim_insert_take_resume();
 		    return VIM_EDITOR_WAIT;
 		}
 		else if (vim_normal_continuation_active()
@@ -1493,6 +1520,7 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		else
 		{
 		    (void)vim_normal_take_resume();
+		    (void)vim_insert_take_resume();
 		    return VIM_EDITOR_CONTINUE;
 		}
 	    }
@@ -1502,7 +1530,8 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 	    }
 	}
 	else if (vim_input_request_is_waiting(&vim_cur_input_request)
-			|| vim_normal_continuation_active())
+			|| vim_normal_continuation_active()
+			|| vim_insert_continuation_active())
 	    vim_editor_cancel_continuation(driver);
 
 	if (stuff_empty())
@@ -1760,8 +1789,9 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		if (vim_input_request_is_waiting(&vim_cur_input_request))
 		{
 		    driver->wait_deadline =
-				    vim_cur_input_request.deadline;
+			    vim_cur_input_request.deadline;
 		    (void)vim_normal_take_resume();
+		    (void)vim_insert_take_resume();
 		    return VIM_EDITOR_WAIT;
 		}
 	    }
@@ -1775,13 +1805,15 @@ vim_editor_driver_turn(vim_editor_driver_T *driver)
 		if (vim_input_request_is_waiting(&vim_cur_input_request))
 		{
 		    driver->wait_deadline =
-				    vim_cur_input_request.deadline;
+			    vim_cur_input_request.deadline;
 		    (void)vim_normal_take_resume();
+		    (void)vim_insert_take_resume();
 		    return VIM_EDITOR_WAIT;
 		}
 	    }
 	}
     (void)vim_normal_take_resume();
+    (void)vim_insert_take_resume();
     return VIM_EDITOR_CONTINUE;
 }
 

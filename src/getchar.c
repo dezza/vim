@@ -6146,15 +6146,20 @@ vgetorpeek(int advance, int may_yield)
 			/* Suspend instead of blocking: display already
 			 * balanced above, busy stays held, typebuf and
 			 * globals stay untouched for resume.  The arm is
-			 * consumed here so no other read can spend it, and
-			 * the deadline is kept across re-yields: only the
-			 * first suspend of a logical request sets it. */
+			 * consumed here so no other read can spend it.  A
+			 * resumed phase may add a nearer sub-wait deadline,
+			 * but never extends the logical request's deadline. */
 			vgetorpeek_undo_display(showcmd_idx,
 							    showing_partial);
 			if (!vim_input_request_is_waiting(
 						&vim_cur_input_request))
 			    vim_cur_input_request.deadline =
 							input_wait.deadline;
+			else
+			    vim_cur_input_request.deadline = vim_deadline_min(
+					    vim_loop_monotonic_clock(),
+					    vim_cur_input_request.deadline,
+					    input_wait.deadline);
 			vim_cur_input_request.timedout = timedout;
 			vim_cur_input_request.mapdepth = mapdepth;
 			vim_cur_input_request.mode_deleted = mode_deleted;

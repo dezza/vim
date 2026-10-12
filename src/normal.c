@@ -388,6 +388,9 @@ static int normal_resume_armed = FALSE;
 // found only once the full prefix was known; consumed by the driver
 // turn, which cancels through the shared helper.
 static int normal_dispatch_declined = FALSE;
+// Retain mapping length across the abandoned Normal frame while Insert
+// continuation owns the next turns.
+static int old_mapped_len = 0;
 
     static void
 normal_mouse_hold(cmdarg_T *cap)
@@ -1306,14 +1309,15 @@ normal_cmd(
     int		need_flushbuf = FALSE;	// need to call out_flush()
     pos_T	old_pos;		// cursor position before command
     int		mapped_len;
-    static int	old_mapped_len = 0;
     int		idx;
     int		set_prevcount = FALSE;
     int		save_did_cursorhold = did_cursorhold;
     int		did_resume_input = FALSE;   // this turn resumed a suspension
+    int		insert_yield_ok;
     normal_count_phase_T resume_count_phase = NORMAL_COUNT_NONE;
     normal_count_phase_T count_phase = NORMAL_COUNT_NONE;
     int		morechars_suspended = FALSE;
+    int		insert_continuation_was_active;
 #ifdef FEAT_EVAL
     int		did_visual_op = FALSE;
 #endif
@@ -1753,6 +1757,7 @@ resume_handler:
     State = MODE_NORMAL;
     if (!normal_input_cont.active || ca.resumed)
 	normal_input_cont.handler_suspended = FALSE;
+    insert_continuation_was_active = vim_insert_continuation_active();
     ca.arg = nv_cmds[idx].cmd_arg;
     (nv_cmds[idx].cmd_func)(&ca);
 
@@ -1760,6 +1765,17 @@ resume_handler:
 	goto normal_suspended;
     else if (did_resume_input)
 	normal_input_cont.handler_phase = NORMAL_HANDLER_NONE;
+    if (!insert_continuation_was_active
+	    && vim_insert_continuation_active())
+    {
+	/* edit() suspended and transferred the caller's remaining Normal
+	 * epilogue to the Insert owner.  Drop any resumed Normal record now;
+	 * the driver resumes Insert directly until its completion. */
+	if (did_resume_input)
+	    vim_normal_discard_continuation();
+	normal_mouse_release(&ca);
+	return;
+    }
     if (did_resume_input)
     {
 	if (normal_dispatch_declined)
@@ -1927,7 +1943,24 @@ normal_end:
 	}
 	if (restart_edit != 0 && !VIsual_active
 		&& (did_resume_input ? mapped_len : old_mapped_len) == 0)
+	{
+	    insert_yield_ok = vim_input_yield_allowed() && !ex_normal_busy
+		&& !(State & MODE_INSERT)
+		&& !vim_insert_continuation_active();
+	    if (insert_yield_ok)
+	    {
+		vim_insert_allow_yield_once();
+		vim_insert_save_caller(0, restart_edit, ca.opcount, TRUE);
+	    }
 	    (void)edit(restart_edit, FALSE, 1L);
+	    if (insert_yield_ok && vim_insert_continuation_active())
+	    {
+		if (did_resume_input)
+		    vim_normal_discard_continuation();
+		normal_mouse_release(&ca);
+		return;
+	    }
+	}
     }
 
     if (restart_VIsual_select == 2)
@@ -1938,6 +1971,93 @@ normal_end:
     if (did_resume_input)
 	vim_normal_discard_continuation();
     normal_mouse_release(&ca);
+}
+
+/*
+ * Complete the caller-owned Normal epilogue for a plain Insert session
+ * after its original normal_cmd() frame was abandoned at WAIT.
+ */
+    void
+vim_normal_insert_exit_epilogue(oparg_T *oap, int edit_retval)
+{
+    int retval = edit_retval ? CA_COMMAND_BUSY : 0;
+    int cmdchar = vim_insert_caller_cmdchar();
+    int idx = find_command(cmdchar);
+
+    if (vim_insert_caller_is_restart())
+    {
+	opcount = vim_insert_caller_opcount();
+	if (restart_VIsual_select == 2)
+	    restart_VIsual_select = 1;
+	return;
+    }
+
+    if (restart_edit == 0)
+	restart_edit = vim_insert_caller_restart_save();
+    if (old_mapped_len > 0)
+	old_mapped_len = typebuf_maplen();
+
+    msg_didout = FALSE;
+    msg_col = 0;
+    did_cursorhold = FALSE;
+    opcount = vim_insert_caller_opcount();
+    msg_nowait = FALSE;
+
+    if (!finish_op
+	    && !oap->op_type
+	    && (idx < 0 || !(nv_cmds[idx].cmd_flags & NV_KEEPREG)))
+	clearop(oap);
+
+    if (oap->op_type == OP_NOP)
+	may_trigger_modechanged();
+    if (oap->op_type == OP_NOP && oap->regname == 0
+						     && cmdchar != K_CURSORHOLD)
+	clear_showcmd();
+
+    checkpcmark();
+    if (has_mbyte)
+	mb_adjust_cursor();
+    if (curwin->w_p_scb)
+    {
+	validate_cursor();
+	do_check_scrollbind(TRUE);
+    }
+    if (curwin->w_p_crb)
+    {
+	validate_cursor();
+	do_check_cursorbind();
+    }
+
+#ifdef FEAT_TERMINAL
+    if (term_job_running(curbuf->b_term))
+	restart_edit = 0;
+#endif
+
+    if (oap->op_type == OP_NOP
+	    && ((restart_edit != 0 && !VIsual_active && old_mapped_len == 0)
+		|| restart_VIsual_select == 1)
+	    && !(retval & CA_COMMAND_BUSY)
+	    && stuff_empty()
+	    && oap->regname == 0)
+    {
+	if (restart_VIsual_select == 1)
+	{
+	    VIsual_select = TRUE;
+	    may_trigger_modechanged();
+	    showmode();
+	    restart_VIsual_select = 0;
+	    VIsual_select_reg = 0;
+	}
+	if (restart_edit != 0 && !VIsual_active && old_mapped_len == 0)
+	{
+	    vim_insert_allow_yield_once();
+	    vim_insert_mark_restart();
+	    (void)edit(restart_edit, FALSE, 1L);
+	}
+    }
+
+    if (restart_VIsual_select == 2)
+	restart_VIsual_select = 1;
 }
 
 #ifdef FEAT_EVAL
@@ -8223,6 +8343,7 @@ invoke_edit(
     int		startln)
 {
     int		restart_edit_save = 0;
+    int		insert_yield_ok;
 
     // Complicated: When the user types "a<C-O>a" we don't want to do Insert
     // mode recursively.  But when doing "a<C-O>." or "a<C-O>rx" we do allow
@@ -8239,8 +8360,25 @@ invoke_edit(
     // from insert mode, for 'o/O' this has already been done in n_opencmd
     if (cap->cmdchar != 'O' && cap->cmdchar != 'o')
 	curbuf->b_last_changedtick_i = CHANGEDTICK(curbuf);
+    // Only plain Insert entries have a transferable Normal epilogue.
+    // Operator, register-prefixed and Visual entries keep edit() blocking
+    // so their caller frames retain their existing semantics.
+
+    insert_yield_ok = vim_input_yield_allowed()
+	&& cap->oap->op_type == OP_NOP && cap->oap->regname == 0
+	&& !VIsual_active && !ex_normal_busy && !(State & MODE_INSERT)
+	&& !vim_insert_continuation_active();
+    if (insert_yield_ok)
+    {
+	vim_insert_allow_yield_once();
+	vim_insert_save_caller(restart_edit_save, cap->cmdchar,
+		cap->opcount, FALSE);
+    }
     if (edit(cmd, startln, cap->count1))
 	cap->retval |= CA_COMMAND_BUSY;
+
+	if (insert_yield_ok && vim_insert_continuation_active())
+	return;
 
     if (restart_edit == 0)
 	restart_edit = restart_edit_save;

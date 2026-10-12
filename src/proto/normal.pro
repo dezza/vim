@@ -5,6 +5,7 @@ void vim_normal_arm_resume(void);
 int vim_normal_take_resume(void);
 void vim_normal_discard_continuation(void);
 int vim_normal_continuation_active(void);
+void vim_normal_insert_exit_epilogue(oparg_T *oap, int edit_retval);
 int visual_commit_check(cmdarg_T *cap);
 int vim_normal_resume_validate(oparg_T *oap);
 void check_visual_highlight(void);

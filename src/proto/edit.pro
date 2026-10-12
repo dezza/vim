@@ -1,5 +1,17 @@
 /* edit.c */
 int edit(int cmdchar, int startln, long count);
+void vim_insert_arm_resume(void);
+int vim_insert_take_resume(void);
+void vim_insert_discard_continuation(void);
+int vim_insert_continuation_active(void);
+int vim_insert_resume_turn(void);
+void vim_insert_allow_yield_once(void);
+void vim_insert_mark_restart(void);
+void vim_insert_save_caller(int restart_save, int cmdchar, long opcount, int is_restart);
+int vim_insert_caller_restart_save(void);
+int vim_insert_caller_cmdchar(void);
+long vim_insert_caller_opcount(void);
+int vim_insert_caller_is_restart(void);
 int ins_need_undo_get(void);
 void ins_redraw(int ready);
 void edit_putchar(int c, int highlight);
