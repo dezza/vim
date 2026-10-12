@@ -363,6 +363,70 @@ func Test_insert_yield_ctrl_o_reenter()
   call delete('.Xexp_ctrlo_in.txt.swp')
 endfunc
 
+" A CTRL-O restart that receives ESC before any WAIT must release its
+" executing reservation, so a later plain Insert can yield and resume.
+func Test_insert_yield_ctrl_o_sync_releases_reservation()
+  CheckRunVimInTerminal
+
+  let log = getcwd() .. '/Xexp_ctrlo_sync.log'
+  let done = 'Xexp_ctrlo_sync_done.txt'
+  let script = 'Xexp_ctrlo_sync_setup.vim'
+  call delete(log)
+  call delete(done)
+  call writefile(['aaaaa', 'bbbbb', 'ccccc', 'ddddd', 'eeeee'],
+        \ 'Xexp_ctrlo_sync_in.txt')
+  call writefile([
+        \ 'func FeedSyncRestart()',
+        \ "  call delete('" .. log .. "')",
+        \ "  return \"i\\<C-O>3j\\<Esc>:call writefile(['done'], '"
+        \ .. done .. "')\\<CR>\"",
+        \ 'endfunc',
+        \ 'nnoremap <expr> <F5> FeedSyncRestart()'], script)
+  call delete('Xexp_ctrlo_sync_out.txt')
+  call delete('.Xexp_ctrlo_sync_in.txt.swp')
+
+  let buf = RunVimInTerminal('-n -S ' .. script .. ' Xexp_ctrlo_sync_in.txt',
+        \ #{rows: 10,
+        \   env: #{VIM_EXP_NORMAL_YIELD: '1',
+        \          VIM_EXP_LOG: log}})
+  call WaitForAssert({-> assert_match('aaaaa', term_getline(buf, 1))})
+  call term_sendkeys(buf, "\<F5>")
+  call WaitForAssert({-> assert_true(filereadable(done))})
+  call TermWait(buf, 200)
+  call assert_equal([], filereadable(log)
+        \ ? filter(readfile(log), 'v:val =~# "^EXP INSERT EXEC"') : [])
+  let base_waits = filereadable(log)
+        \ ? len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) : 0
+
+  " A stale executing reservation would make this fresh Insert block without
+  " a driver WAIT.  Then resume it and prove it completes exactly once.
+  call term_sendkeys(buf, 'i')
+  call WaitForAssert({-> assert_true(filereadable(log)
+        \ && len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')) == base_waits + 1,
+        \ filereadable(log) ? string(readfile(log)) : 'no wait log')})
+  call term_sendkeys(buf, 'z')
+  call WaitForAssert({-> assert_equal(base_waits + 2,
+        \ len(filter(readfile(log), 'v:val =~# "^EXP WAIT"')))})
+  call WaitForAssert({-> assert_equal('zddddd', term_getline(buf, 4))})
+  call term_sendkeys(buf, "\<Esc>")
+  call WaitForAssert({-> assert_equal(1,
+        \ len(filter(readfile(log), 'v:val =~# "^EXP INSERT EXEC"')))})
+
+  call term_sendkeys(buf, ":w! Xexp_ctrlo_sync_out.txt\<CR>")
+  call WaitForAssert({-> assert_true(filereadable('Xexp_ctrlo_sync_out.txt'))})
+  call StopVimInTerminal(buf)
+  let lines = readfile('Xexp_ctrlo_sync_out.txt')
+  call assert_equal(['aaaaa', 'bbbbb', 'ccccc', 'zddddd', 'eeeee'], lines)
+
+  only!
+  call delete(log)
+  call delete(done)
+  call delete('Xexp_ctrlo_sync_in.txt')
+  call delete('Xexp_ctrlo_sync_out.txt')
+  call delete(script)
+  call delete('.Xexp_ctrlo_sync_in.txt.swp')
+endfunc
+
 " K_IGNORE across WAIT: a key mapped to <Nop> inside suspended Insert
 " input is skipped by the main loop without disturbing the session.
 " The following real key inserts exactly once.

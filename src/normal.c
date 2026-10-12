@@ -1980,6 +1980,8 @@ normal_end:
 		normal_mouse_release(&ca);
 		return;
 	    }
+	    if (insert_yield_ok)
+		vim_insert_finish_session(oap);
 	}
     }
 
