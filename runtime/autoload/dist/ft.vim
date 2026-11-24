@@ -365,6 +365,25 @@ export def FTheader()
   endif
 enddef
 
+# SUSE package .changes (changelog)
+export def FTsusechanges()
+  if did_filetype() | return | endif
+
+  var rpmspec = printf('%s.spec', expand('%:p:r'))
+  if !empty(bufname()) && filereadable(rpmspec)
+    setf susechanges
+    return
+  endif
+
+  # Standard separator 67 exact; tolerate off-by-one.
+  if getline(1) !~# '^-\{66,68}$'
+    return
+  endif
+  if getline(2) =~# '^\a\{3} \a\{3}  \=\d\{1,2}\%( \d\d:\d\d:\d\d \a\+\%( \a\+\)\=\)\= \d\{4} \+- .\+$'
+    setf susechanges
+  endif
+enddef
+
 # This function checks if one of the first ten lines start with a '@'.  In
 # that case it is probably a change file.
 # If the first line starts with # or ! it's probably a ch file.

@@ -219,6 +219,7 @@ endif
 au BufNewFile,BufRead *.h			call dist#ft#FTheader()
 
 " Changelog
+au BufNewFile,BufRead *.changes		call dist#ft#FTsusechanges()
 au BufNewFile,BufRead changelog.Debian,changelog.dch,NEWS.Debian,NEWS.dch,*/debian/changelog
 					\	setf debchangelog
 
