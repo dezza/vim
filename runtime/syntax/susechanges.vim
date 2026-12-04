@@ -10,7 +10,7 @@ endif
 let s:cpo_save = &cpo
 set cpo&vim
 
-syn match susechangesSeparator /^-\{40,78}$/
+syn match susechangesSeparator /^-\{67}$/
 let s:date = '^\a\{3} \a\{3} [ 0-9]\d \d\d:\d\d:\d\d \a\+\%( \a\+\)\= \d\{4} - .*$'
 if get(g:, 'susechanges_style_warnings', 1)
   syn match susechangesMissingBlank /^.*\S.*$/ contained
@@ -31,8 +31,9 @@ syn match susechangesReference /\<jsc#[[:alpha:]][[:alnum:]_]*-\d\+\>/
 syn match susechangesReference /\<CVE-\d\{4}-\d\+\>/
 
 if get(g:, 'susechanges_style_warnings', 1)
-  syn match susechangesBadBullet /^\%(-\{40,78}$\)\@!\%(- \|  \* \|    +\)\@![ \t]*[-+*]/
+  syn match susechangesBadBullet /^\%(-\{40,}$\)\@!\%(- \|  \* \|    [+*] \)\@![ \t]*[-+*]/
   syn match susechangesLongLine /\%>67v.*$/ contains=susechangesEmail,susechangesBugReference,susechangesReference
+  syn match susechangesBadSeparator /^\%(-\{67}$\)\@!-\{40,}$/
 endif
 
 hi def link susechangesSeparator Comment
@@ -46,6 +47,7 @@ if get(g:, 'susechanges_style_warnings', 1)
   hi def link susechangesMissingBlank Error
   hi def link susechangesBadBullet Error
   hi def link susechangesLongLine WarningMsg
+  hi def link susechangesBadSeparator Error
 endif
 
 let b:current_syntax = "susechanges"
