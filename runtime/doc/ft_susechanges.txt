@@ -1,0 +1,173 @@
+*ft_susechanges.txt*	Filetype plugin for SUSE package changes
+
+==============================================================================
+CONTENTS					*susechanges*
+
+1. Introduction					|susechanges-intro|
+2. Settings					|susechanges-settings|
+3. FAQ						|susechanges-faq|
+4. References					|susechanges-references|
+
+==============================================================================
+INTRODUCTION					*susechanges-intro*
+
+This plugin provides syntax highlighting and editing support for SUSE package
+changelogs (.changes files).
+
+A .changes file is detected as susechanges if a corresponding .spec file
+exists or its first two lines contain a recognized separator and date header.
+
+==============================================================================
+SETTINGS					*susechanges-settings*
+
+The following global variables can be defined in your vimrc.
+
+						*g:susechanges_recommended_style*
+g:susechanges_recommended_style~
+	Enable recommended editing settings: 'expandtab', 'textwidth' of 67,
+	and 'formatoptions' without |fo-a| with |fo-r|: >
+		setlocal expandtab
+		setlocal textwidth=67
+		setlocal formatoptions-=a
+		setlocal formatoptions+=r
+<
+	Defaults to |ft_recommended_style| or 1 if unset.
+
+        g:susechanges_recommended_style exists to exclude it from a global
+	preference of recommended style.
+
+	To disable it: >
+		let g:susechanges_recommended_style = 0
+<
+						*g:susechanges_style_warnings*
+g:susechanges_style_warnings~
+	Enable syntax highlighting for style violations:
+
+	- Separators of 40 or more hyphens, except exactly 67.
+	- Nonblank lines immediately following recognized date headers.
+	- Incorrect bullet markers or indentation.
+	- Text beyond 67 virtual columns.
+
+	Recognized bullet styles: >
+	  - Main entry
+	    * Subentry
+	      + Nested entry
+	      * Alternative nested entry
+<
+	Enabled by default.  To disable it: >
+		let g:susechanges_style_warnings = 0
+<
+==============================================================================
+FAQ						*susechanges-faq*
+
+How do I prevent bullet markers from being repeated when wrapping text? >
+
+		setlocal comments=fb:-,fb:*,fb:+
+<
+	This also disables automatic bullet insertion when pressing <Enter>
+	in Insert mode.
+
+	See |format-comments| and |'comments'|.
+
+How do I disable automatic wrapping but retain bullet continuation?
+
+	Remove the automatic formatting and wrapping flags from
+	'formatoptions': >
+
+		setlocal formatoptions-=a
+		setlocal formatoptions-=t
+		setlocal formatoptions-=c
+		setlocal formatoptions+=r
+<
+	Manual formatting remains available with |gq|.
+
+	See |'formatoptions'| and |fo-table|.
+
+How do I enable automatic continuation of "+" bullet markers?
+
+	By default, only "-" and "*" are recognized as comment leaders.
+	To include "+": >
+
+		setlocal comments+=b:+
+<
+	Note that syntax highlighting already accepts properly indented
+	"+" markers independently of 'comments'.
+
+Why is my .changes file not recognized?
+
+	Filetype detection requires either a corresponding .spec file
+	or a recognized changelog separator and date header on the first
+	two lines.  To set the filetype manually: >
+
+		:setlocal filetype=susechanges
+<
+	See |filetype|.
+
+How do I customize editing settings?
+
+	To customize window-local and buffer-local options for this filetype,
+	use |:setlocal| in after/ftplugin/susechanges.vim.
+
+	For example, to disable automatic bullet continuation: >
+		setlocal formatoptions-=r
+<
+	See |option-summary|, |global-local|, |local-noglobal| and
+	|ftplugin-overrule|.
+
+Why are some existing changelog entries highlighted as errors?
+
+	Style warnings check formatting conventions which may not have
+	been followed by older changelog entries.
+
+	To disable style warnings without affecting editing settings
+	or ordinary syntax highlighting: >
+
+		let g:susechanges_style_warnings = 0
+<
+	See |g:susechanges_style_warnings|.
+
+How do I customize style warning colors?
+
+	The following highlight groups can be customized:
+
+	Highlight group			Default		Purpose ~
+	susechangesBadBullet		Error		Bullet style
+	susechangesBadSeparator		Error		Separator length
+	susechangesMissingBlank		Error		Missing blank line
+	susechangesLongLine		WarningMsg	Line length
+
+	For example, in after/syntax/susechanges.vim: >
+
+		highlight! link susechangesBadBullet WarningMsg
+<
+	See |:highlight| and |:highlight-link|.
+
+Does this plugin validate changelogs?
+
+	No. Style warnings are highlight guidelines - not validation.
+==============================================================================
+REFERENCES					*susechanges-references*
+
+SUSE Changes
+  https://en.opensuse.org/openSUSE:Creating_a_changes_file_(RPM)
+
+Packaging
+  https://en.opensuse.org/openSUSE:Package_maintenance
+  https://en.opensuse.org/openSUSE:Packaging_Conventions_RPM_Macros
+  https://documentation.suse.com/en-us/sbp/systems-management/html/SBP-RPM-Packaging/
+
+Open Build Service
+  User guide:
+    https://openbuildservice.org/help/manuals/obs-user-guide/
+  Basic workflow:
+    https://open-build-service.org/help/manuals/obs-user-guide/cha-obs-basicworkflow
+  Project configuration:
+    https://openbuildservice.org/help/manuals/obs-user-guide/cha-obs-concepts#id-1.2.10.3.4.4
+    https://openbuildservice.org/help/manuals/obs-user-guide/cha-obs-prjconfig.html
+  Cross-distribution packaging:
+    https://en.opensuse.org/openSUSE:Build_Service_cross_distribution_howto
+  Package signing:
+    https://en.opensuse.org/openSUSE:Build_Service_Signer#Description
+
+==============================================================================
+ vim:tw=78:sw=4:noet:ts=8:ft=help:norl:
