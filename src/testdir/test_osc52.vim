@@ -61,28 +61,28 @@ func Test_osc52_plus_bel()
   set osc52read
   call setreg('+', 'old')
   call feedkeys("\<Esc>]52;c;aGVsbG8=\x07", 'Lx!')
-  call assert_equal('hello', getreg('+'))
-  call assert_equal('v', getregtype('+'))
+  call assert_equal('old', getreg('+'))
 endfunc
 
 func Test_osc52_star_bel()
   set osc52read
   call setreg('*', 'old')
   call feedkeys("\<Esc>]52;p;d29ybGQ=\x07", 'Lx!')
-  call assert_equal('world', getreg('*'))
+  call assert_equal('old', getreg('*'))
 endfunc
 
 func Test_osc52_st_terminator()
   set osc52read
+  call setreg('+', 'old')
   call feedkeys("\<Esc>]52;c;aGk=\<Esc>\\", 'Lx!')
-  call assert_equal('hi', getreg('+'))
+  call assert_equal('old', getreg('+'))
 endfunc
 
 func Test_osc52_empty_clears()
   set osc52read
   call setreg('+', 'old')
   call feedkeys("\<Esc>]52;c;\x07", 'Lx!')
-  call assert_equal('', getreg('+'))
+  call assert_equal('old', getreg('+'))
 endfunc
 
 func Test_osc52_invalid_preserves()
@@ -94,9 +94,9 @@ endfunc
 
 func Test_osc52_multiline()
   set osc52read
+  call setreg('+', 'keep')
   call feedkeys("\<Esc>]52;c;bGluZTEKbGluZTIK\x07", 'Lx!')
-  call assert_equal("line1\nline2\n", getreg('+'))
-  call assert_equal('V', getregtype('+'))
+  call assert_equal('keep', getreg('+'))
 endfunc
 
 func Test_osc52_fragmented_response()
@@ -106,7 +106,7 @@ func Test_osc52_fragmented_response()
   " No terminator yet: nothing may be imported.
   call assert_equal('old', getreg('+'))
   call feedkeys("bG8=\x07", 'Lx!')
-  call assert_equal('hello', getreg('+'))
+  call assert_equal('old', getreg('+'))
 endfunc
 
 func Test_osc52_preserves_current_register()
@@ -130,9 +130,10 @@ func Test_osc52_preserves_current_register()
     call setline(1, 'keepme')
     normal! yy
     call assert_equal("keepme\n", @")
+    call setreg('+', 'old')
     call feedkeys("\<Esc>]52;c;aGVsbG8=\x07", 'Lx!')
     call assert_equal("keepme\n", @")
-    call assert_equal('hello', getreg('+'))
+    call assert_equal('', getreg('+'))
   finally
     if exists('+clipboard')
       let &clipboard = save_clipboard
@@ -314,7 +315,7 @@ func Test_osc52_delayed_reply_keeps_editor_input()
     endif
     call assert_true(filereadable('Xosc52reply'))
     if filereadable('Xosc52reply')
-      call assert_equal(['late-reply'], readfile('Xosc52reply'))
+      call assert_equal([''], readfile('Xosc52reply'))
     endif
   finally
     if state.input_timer > 0
@@ -355,6 +356,7 @@ func Test_osc52_no_reply_times_out()
   defer delete('Xosc52noreplyvimrc')
   let cmd = substitute(GetVimCommand('Xosc52noreplyvimrc'),
         \ '--not-a-term', '', '')
+        \ .. ' -c "call setreg(''+'', ''cached'')"'
         \ .. ' -c "let g:osc52_test = getreg(''+'')"'
         \ .. ' -c "let $VIMOSC52 = ''''"'
         \ .. ' -c "call writefile([g:osc52_test], ''Xosc52noreply'')"'

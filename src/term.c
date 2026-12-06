@@ -1628,6 +1628,8 @@ init_term_props(int all)
 }
 #ifdef FEAT_CLIPBOARD_OSC52
 static unsigned osc52_response_count[2] = {0, 0};
+static bool osc52_pending[2] = {FALSE, FALSE};
+static bool osc52_quarantine[2] = {FALSE, FALSE};
 static bool osc52_defaults_initialized = FALSE;
 
     static int
@@ -1656,6 +1658,19 @@ term_osc52_is_enabled(void)
 	osc52_defaults_initialized = TRUE;
     }
     return mode != 0;
+}
+
+    static void
+osc52_clear_register(int regname)
+{
+    yankreg_T *old_y_current = get_y_current();
+    yankreg_T *old_y_previous = get_y_previous();
+
+    get_yank_register(regname, TRUE);
+    free_yank_all();
+    get_y_current()->y_size = 0;
+    set_y_previous(old_y_previous);
+    set_y_current(old_y_current);
 }
 
     static char
@@ -1705,6 +1720,7 @@ term_osc52_request(int regname)
     long	timeout = 100L;
     long	remaining;
     char	*msg;
+    bool	received;
 #ifdef ELAPSED_FUNC
     elapsed_T	start_tv;
 #else
@@ -1720,20 +1736,53 @@ term_osc52_request(int regname)
     if (!term_osc52_is_enabled() || !can_get_termresponse())
 	return;
 
+    if (p_ost < timeout)
+	timeout = p_ost;
+
+    // OSC 52 has no request ID.  After an interrupted or unanswered query,
+    // wait briefly before sending another one so a late reply cannot be
+    // mistaken for the next request's response.
+    if (osc52_quarantine[idx])
+    {
+#ifdef ELAPSED_FUNC
+	ELAPSED_INIT(start_tv);
+#else
+	elapsed = 0;
+#endif
+	while (!got_int)
+	{
+#ifdef ELAPSED_FUNC
+	    remaining = timeout - ELAPSED_FUNC(start_tv);
+#else
+	    remaining = timeout - elapsed;
+#endif
+	    if (remaining <= 0 || vpeekc_nomap() != NUL)
+		break;
+	    ui_delay(remaining < 10 ? remaining : 10, FALSE);
+#ifndef ELAPSED_FUNC
+	    elapsed += 10;
+#endif
+	}
+	if (got_int || vpeekc_nomap() != NUL)
+	    return;
+	osc52_quarantine[idx] = FALSE;
+    }
+
+    if (got_int || vpeekc_nomap() != NUL)
+	return;
+
     count = osc52_response_count[idx];
     msg = osc52_msg(regname == '*' ? "p" : "c", "?");
     if (msg == NULL)
 	return;
 
+    osc52_pending[idx] = TRUE;
 #ifdef FEAT_TERMRESPONSE
     termrequest_sent(&osc52_status[idx]);
 #endif
     out_str((char_u *)msg);
     out_flush();
     vim_free(msg);
-
-    if (p_ost < timeout)
-	timeout = p_ost;
 
 #ifdef ELAPSED_FUNC
     ELAPSED_INIT(start_tv);
@@ -1767,6 +1816,16 @@ term_osc52_request(int regname)
 	elapsed += 10;
 #endif
     }
+
+    received = count != osc52_response_count[idx];
+    osc52_pending[idx] = FALSE;
+    if (!received)
+    {
+	// Do not return old, cached register contents as if they were read
+	// from the terminal.
+	osc52_clear_register(regname);
+	osc52_quarantine[idx] = TRUE;
+    }
 }
 
     static void
@@ -1778,6 +1837,16 @@ handle_osc52_read(int regname, char_u *b64)
     long		len;
     yankreg_T	*old_y_current;
     yankreg_T	*old_y_previous;
+    int			idx = regname == '*' ? 0 : 1;
+
+    if (!osc52_pending[idx])
+    {
+	// This may be a late response from a cancelled request.  Drop it and
+	// let the next read proceed without waiting out the quarantine interval.
+	if (osc52_quarantine[idx])
+	    osc52_quarantine[idx] = FALSE;
+	return;
+    }
 
     // b64 points to "<base64> BEL" or "<base64> ESC \\".
     end = vim_strchr(b64, '\007');
@@ -1787,7 +1856,7 @@ handle_osc52_read(int regname, char_u *b64)
 	return;
 
 #ifdef FEAT_TERMRESPONSE
-    osc52_status[regname == '*' ? 0 : 1].tr_progress = STATUS_GOT;
+    osc52_status[idx].tr_progress = STATUS_GOT;
 #endif
     if (end == b64)
     {
