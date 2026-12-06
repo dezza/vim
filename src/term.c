@@ -1628,13 +1628,34 @@ init_term_props(int all)
 }
 #ifdef FEAT_CLIPBOARD_OSC52
 static unsigned osc52_response_count[2] = {0, 0};
+static bool osc52_defaults_initialized = FALSE;
+
+    static int
+term_osc52_mode(void)
+{
+    char_u *value;
+
+    value = mch_getenv((char_u *)"VIMOSC52");
+    if (value != NULL && STRCMP(value, "1") == 0)
+	return 1;
+    if (value != NULL && STRCMP(value, "2") == 0)
+	return 2;
+    return 0;
+}
 
     bool
 term_osc52_is_enabled(void)
 {
-    char_u *value = mch_getenv((char_u *)"VIMOSC52");
+    int mode = term_osc52_mode();
 
-    return value != NULL && STRCMP(value, "1") == 0;
+    if (!osc52_defaults_initialized)
+    {
+	// VIMOSC52=2 opts into reads unless 'osc52read' was set explicitly.
+	if (mode == 2 && !option_was_set((char_u *)"osc52read"))
+	    p_osc52read = TRUE;
+	osc52_defaults_initialized = TRUE;
+    }
+    return mode != 0;
 }
 
     static char

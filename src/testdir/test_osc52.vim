@@ -24,7 +24,41 @@ func Test_osc52_01_read_disabled()
   endtry
 endfunc
 
+func Test_osc52_environment_read_default()
+  let save_env = $VIMOSC52
+  let result_file = 'Xosc52env'
+  let script_file = 'Xosc52env.vim'
+  try
+    call writefile(['call writefile([string(&osc52read)], "' .. result_file .. '")',
+          \ 'qa!'], script_file)
+    let $VIMOSC52 = '1'
+    call system(GetVimCommand() .. ' -es -S ' .. script_file)
+    call assert_equal(['0'], readfile(result_file))
+
+    let $VIMOSC52 = '2'
+    call system(GetVimCommand() .. ' -es -S ' .. script_file)
+    call assert_equal(['1'], readfile(result_file))
+
+    call writefile(['set noosc52read',
+          \ 'call writefile([string(&osc52read)], "' .. result_file .. '")',
+          \ 'qa!'], script_file)
+    call system(GetVimCommand() .. ' -es -S ' .. script_file)
+    call assert_equal(['0'], readfile(result_file))
+
+    let $VIMOSC52 = 'invalid'
+    call writefile(['call writefile([string(&osc52read)], "' .. result_file .. '")',
+          \ 'qa!'], script_file)
+    call system(GetVimCommand() .. ' -es -S ' .. script_file)
+    call assert_equal(['0'], readfile(result_file))
+  finally
+    let $VIMOSC52 = save_env
+    call delete(result_file)
+    call delete(script_file)
+  endtry
+endfunc
+
 func Test_osc52_plus_bel()
+  set osc52read
   call setreg('+', 'old')
   call feedkeys("\<Esc>]52;c;aGVsbG8=\x07", 'Lx!')
   call assert_equal('hello', getreg('+'))
@@ -32,35 +66,41 @@ func Test_osc52_plus_bel()
 endfunc
 
 func Test_osc52_star_bel()
+  set osc52read
   call setreg('*', 'old')
   call feedkeys("\<Esc>]52;p;d29ybGQ=\x07", 'Lx!')
   call assert_equal('world', getreg('*'))
 endfunc
 
 func Test_osc52_st_terminator()
+  set osc52read
   call feedkeys("\<Esc>]52;c;aGk=\<Esc>\\", 'Lx!')
   call assert_equal('hi', getreg('+'))
 endfunc
 
 func Test_osc52_empty_clears()
+  set osc52read
   call setreg('+', 'old')
   call feedkeys("\<Esc>]52;c;\x07", 'Lx!')
   call assert_equal('', getreg('+'))
 endfunc
 
 func Test_osc52_invalid_preserves()
+  set osc52read
   call setreg('+', 'keep')
   call feedkeys("\<Esc>]52;c;!!!\x07", 'Lx!')
   call assert_equal('keep', getreg('+'))
 endfunc
 
 func Test_osc52_multiline()
+  set osc52read
   call feedkeys("\<Esc>]52;c;bGluZTEKbGluZTIK\x07", 'Lx!')
   call assert_equal("line1\nline2\n", getreg('+'))
   call assert_equal('V', getregtype('+'))
 endfunc
 
 func Test_osc52_fragmented_response()
+  set osc52read
   call setreg('+', 'old')
   call feedkeys("\<Esc>]52;c;aGVs", 'Lx!')
   " No terminator yet: nothing may be imported.
@@ -79,6 +119,7 @@ func Test_osc52_preserves_current_register()
     let save_clipboard = &clipboard
   endif
   try
+    set osc52read
     set clipmethod=osc52
     if v:clipmethod !=# 'osc52'
       throw 'Skipped: OSC 52 clipboard backend unavailable'

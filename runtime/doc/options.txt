@@ -6701,6 +6701,9 @@ A jump table for the options with a short description can be found at |Q_op|.
 	When enabled, Vim requests the terminal clipboard contents when reading
 	the "+" or "*" register.  When disabled, reading either register with
 	the native OSC 52 clipboard method gives E1590.
+	The |$VIMOSC52| environment variable can set the startup defaults:
+	"1" enables OSC 52 clipboard writes, and "2" also enables clipboard
+	reads.  This does not override an explicit setting of 'osc52read'.
 
 	Reading the clipboard over SSH can wait for a terminal response.  As an
 	alternative, use the terminal's bracketed paste command, which sends the
