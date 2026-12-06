@@ -39,6 +39,10 @@ func Test_osc52_environment_read_default()
     call system(GetVimCommand() .. ' -es -S ' .. script_file)
     call assert_equal(['1'], readfile(result_file))
 
+    call system(GetVimCommand() .. ' --cmd "set noosc52read" -es -S '
+          \ .. script_file)
+    call assert_equal(['0'], readfile(result_file))
+
     call writefile(['set noosc52read',
           \ 'call writefile([string(&osc52read)], "' .. result_file .. '")',
           \ 'qa!'], script_file)
