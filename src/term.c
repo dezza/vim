@@ -1722,7 +1722,9 @@ term_osc52_request(int regname)
 	if (remaining <= 0)
 	    break;
 
-	(void)vpeekc_nomap();
+	// Let Vim process pending user input instead of waiting for the timeout.
+	if (vpeekc_nomap() != NUL)
+	    break;
 	if (got_int || count != osc52_response_count[idx])
 	    break;
 

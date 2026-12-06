@@ -50,12 +50,34 @@ func Test_osc52_fragmented_response()
 endfunc
 
 func Test_osc52_preserves_current_register()
-  call setline(1, 'keepme')
-  normal! yy
-  call assert_equal("keepme\n", @")
-  call feedkeys("\<Esc>]52;c;aGVsbG8=\x07", 'Lx!')
-  call assert_equal('hello', getreg('+'))
-  call assert_equal("keepme\n", @")
+  if !exists('+clipmethod')
+    throw 'Skipped: clipmethod option not supported'
+  endif
+  let save_clipmethod = &clipmethod
+  let save_clipboard = ''
+  if exists('+clipboard')
+    let save_clipboard = &clipboard
+  endif
+  try
+    set clipmethod=osc52
+    if v:clipmethod !=# 'osc52'
+      throw 'Skipped: OSC 52 clipboard backend unavailable'
+    endif
+    if exists('+clipboard')
+      set clipboard=
+    endif
+    call setline(1, 'keepme')
+    normal! yy
+    call assert_equal("keepme\n", @")
+    call feedkeys("\<Esc>]52;c;aGVsbG8=\x07", 'Lx!')
+    call assert_equal("keepme\n", @")
+    call assert_equal('hello', getreg('+'))
+  finally
+    if exists('+clipboard')
+      let &clipboard = save_clipboard
+    endif
+    let &clipmethod = save_clipmethod
+  endtry
 endfunc
 
 func Test_osc52_clipmethod_selected()
@@ -131,6 +153,170 @@ func Test_osc52_late_reply_before_shell_handoff()
     if state.timer > 0
       call timer_stop(state.timer)
     endif
+    call job_stop(job, 'kill')
+  endtry
+endfunc
+
+func Osc52LatencyOutput(state, channel, msg)
+  let a:state.output ..= a:msg
+  let a:state.query_count = len(split(a:state.output, "\e]52;c;?\x07", 1)) - 1
+  if !a:state.queried && stridx(a:state.output, "\e]52;c;?\x07") >= 0
+    let a:state.queried = 1
+    let a:state.query_time = reltime()
+    let keys = "iresponsive\<Esc>"
+          \ .. ":call writefile(getline(1, '$'), 'Xosc52latency')\<CR>"
+    let a:state.input_timer = timer_start(10,
+          \ {-> ch_sendraw(a:channel, keys)})
+    let a:state.input_poll_timer = timer_start(5,
+          \ {-> Osc52LatencyPollInput(a:state)})
+    " OSC 52 reads are capped at 100 ms; reply near that deadline.
+    let a:state.reply_timer = timer_start(80,
+          \ {-> Osc52LatencyReply(a:state, a:channel)})
+  endif
+endfunc
+
+func Osc52LatencyPollInput(state)
+  if filereadable('Xosc52latency')
+        \ && readfile('Xosc52latency') ==# ['responsive']
+    let a:state.input_before_reply = 1
+    let a:state.input_elapsed_ms = reltimefloat(reltime(a:state.query_time)) * 1000
+  elseif reltimefloat(reltime(a:state.query_time)) * 1000 < 100
+    let a:state.input_poll_timer = timer_start(5,
+          \ {-> Osc52LatencyPollInput(a:state)})
+  endif
+endfunc
+
+func Osc52LatencyReply(state, channel)
+  let a:state.input_before_reply = filereadable('Xosc52latency')
+        \ && readfile('Xosc52latency') ==# ['responsive']
+  let a:state.reply_elapsed_ms = reltimefloat(reltime(a:state.query_time)) * 1000
+  let a:state.query_count_before_reply = a:state.query_count
+  call ch_sendraw(a:channel, "\<Esc>]52;c;bGF0ZS1yZXBseQ==\x07")
+  let a:state.quit_timer = timer_start(100,
+        \ {-> ch_sendraw(a:channel,
+        \ ":let $VIMOSC52 = ''\<CR>:call writefile([getreg('+')], 'Xosc52reply')\<CR>:qall!\<CR>")})
+endfunc
+
+func Test_osc52_delayed_reply_keeps_editor_input()
+  CheckUnix
+  CheckFeature job
+  CheckFeature timers
+  CheckFeature termresponse
+  CheckFeature reltime
+
+  call delete('Xosc52latency')
+  defer delete('Xosc52latency')
+  call delete('Xosc52reply')
+  defer delete('Xosc52reply')
+  let vimrc = ['set nocompatible clipmethod=osc52',
+        \ 'set osctimeoutlen=1000 t_RV= t_RF= t_u7=']
+  call writefile(vimrc, 'Xosc52latencyvimrc', 'D')
+  defer delete('Xosc52latencyvimrc')
+
+  let cmd = substitute(GetVimCommand('Xosc52latencyvimrc'),
+        \ '--not-a-term', '', '')
+        \ .. ' -c "let g:osc52_test = getreg(''+'')"'
+  let state = #{output: '', queried: 0, query_count: 0,
+        \ query_count_before_reply: 0,
+        \ input_before_reply: 0, reply_elapsed_ms: -1,
+        \ input_elapsed_ms: -1, query_time: [],
+        \ input_timer: -1, input_poll_timer: -1,
+        \ reply_timer: -1, quit_timer: -1}
+  let job = job_start(cmd, #{pty: 1, out_mode: 'raw',
+        \ env: #{TERM: 'xterm', COLORFGBG: '', VIMOSC52: '1'},
+        \ out_cb: function('Osc52LatencyOutput', [state])})
+  try
+    call WaitForAssert({-> assert_equal('dead', job_status(job))})
+    call assert_equal(0, job_info(job).exitval)
+    call assert_true(state.queried, 'OSC 52 query was emitted: ' .. string(state.output))
+    call assert_equal(1, state.query_count_before_reply,
+          \ 'only the initial query was emitted before the delayed reply')
+    call assert_equal(1, state.query_count, 'register readback sends no second query')
+    call assert_true(state.input_before_reply,
+          \ 'editor processed input before the near-timeout reply')
+    call assert_true(state.reply_elapsed_ms < 100,
+          \ 'near-timeout reply arrived before the 100 ms read timeout')
+    call assert_true(state.input_elapsed_ms >= 0,
+          \ 'editor input processing was observed by the bounded poll')
+    call assert_true(state.input_elapsed_ms < 100,
+          \ 'editor input was processed before the 100 ms read timeout')
+    call assert_true(state.input_elapsed_ms < state.reply_elapsed_ms,
+          \ 'editor input was processed before the reply')
+    call assert_true(state.input_timer > 0, 'input was scheduled')
+    call assert_true(state.reply_timer > 0, 'delayed reply was scheduled')
+    call assert_equal([], timer_info(state.input_timer), 'input timer fired')
+    call assert_equal([], timer_info(state.reply_timer), 'reply timer fired')
+    call assert_equal([], timer_info(state.quit_timer), 'quit timer fired')
+    call assert_true(filereadable('Xosc52latency'))
+    if filereadable('Xosc52latency')
+      call assert_equal(['responsive'], readfile('Xosc52latency'))
+    endif
+    call assert_true(filereadable('Xosc52reply'))
+    if filereadable('Xosc52reply')
+      call assert_equal(['late-reply'], readfile('Xosc52reply'))
+    endif
+  finally
+    if state.input_timer > 0
+      call timer_stop(state.input_timer)
+    endif
+    if state.input_poll_timer > 0
+      call timer_stop(state.input_poll_timer)
+    endif
+    if state.reply_timer > 0
+      call timer_stop(state.reply_timer)
+    endif
+    if state.quit_timer > 0
+      call timer_stop(state.quit_timer)
+    endif
+    call job_stop(job, 'kill')
+  endtry
+endfunc
+
+func Osc52NoReplyOutput(state, channel, msg)
+  let a:state.output ..= a:msg
+  if !a:state.queried && stridx(a:state.output, "\e]52;c;?\x07") >= 0
+    let a:state.queried = 1
+    let a:state.query_time = reltime()
+  endif
+endfunc
+
+func Test_osc52_no_reply_times_out()
+  CheckUnix
+  CheckFeature job
+  CheckFeature termresponse
+  CheckFeature reltime
+
+  call delete('Xosc52noreply')
+  defer delete('Xosc52noreply')
+  call writefile(['set nocompatible clipmethod=osc52',
+        \ 'set osctimeoutlen=1000 t_RV= t_RF= t_u7='],
+        \ 'Xosc52noreplyvimrc', 'D')
+  defer delete('Xosc52noreplyvimrc')
+  let cmd = substitute(GetVimCommand('Xosc52noreplyvimrc'),
+        \ '--not-a-term', '', '')
+        \ .. ' -c "let g:osc52_test = getreg(''+'')"'
+        \ .. ' -c "let $VIMOSC52 = ''''"'
+        \ .. ' -c "call writefile([g:osc52_test], ''Xosc52noreply'')"'
+        \ .. ' -c "qall!"'
+  let state = #{output: '', queried: 0, query_time: []}
+  let job = job_start(cmd, #{pty: 1, out_mode: 'raw',
+        \ env: #{TERM: 'xterm', COLORFGBG: '', VIMOSC52: '1'},
+        \ out_cb: function('Osc52NoReplyOutput', [state])})
+  try
+    call WaitForAssert({-> assert_equal('dead', job_status(job))})
+    call assert_equal(0, job_info(job).exitval)
+    call assert_true(state.queried, 'OSC 52 query was emitted')
+    call assert_equal(1,
+          \ len(split(state.output, "\e]52;c;?\x07", 1)) - 1,
+          \ 'no reply caused a repeated query')
+    call assert_true(filereadable('Xosc52noreply'))
+    if filereadable('Xosc52noreply')
+      call assert_equal([''], readfile('Xosc52noreply'))
+    endif
+    call assert_inrange(80, 500,
+          \ reltimefloat(reltime(state.query_time)) * 1000,
+          \ 'no-reply query completed near its bounded 100 ms timeout')
+  finally
     call job_stop(job, 'kill')
   endtry
 endfunc
