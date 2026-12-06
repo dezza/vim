@@ -3858,3 +3858,7 @@ EXTERN char e_comparison_operators_cannot_be_chained_str[]
 EXTERN char e_unsafe_socket_directory_str[]
 	INIT(= N_("E1589: Socket directory is not safe to use: %s"));
 #endif
+#ifdef FEAT_CLIPBOARD_OSC52
+EXTERN char e_osc52_clipboard_reading_is_disabled_by_osc52read[]
+	INIT(= N_("E1590: OSC 52 clipboard reading is disabled by 'osc52read' option"));
+#endif

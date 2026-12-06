@@ -1,4 +1,4 @@
-*options.txt*	For Vim version 9.2.  Last change: 2026 Nov 24
+*options.txt*	For Vim version 9.2.  Last change: 2026 Dec 06
 
 
 		  VIM REFERENCE MANUAL	  by Bram Moolenaar
@@ -6694,7 +6694,19 @@ A jump table for the options with a short description can be found at |Q_op|.
 	This option cannot be set from a |modeline| or in the |sandbox|, for
 	security reasons.
 
-					*'osctimeoutlen'* *'ost'* *E1568*
+						*'osc52read'* *'o52r'*
+'osc52read' 'o52r'	boolean (default off)
+				global
+				{only when the |+osc52| feature is included}
+	When enabled, Vim requests the terminal clipboard contents when reading
+	the "+" or "*" register.  When disabled, reading either register with
+	the native OSC 52 clipboard method gives E1590.
+
+	Reading the clipboard over SSH can wait for a terminal response.  As an
+	alternative, use the terminal's bracketed paste command, which sends the
+	clipboard text as input instead of making Vim wait for a query response.
+
+						*'osctimeoutlen'* *'ost'* *E1568*
 'osctimeoutlen' 'ost'	number (default 1000)
 			global
 	This option specifies the timeout in milliseconds Vim should wait

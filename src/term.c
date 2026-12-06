@@ -1690,6 +1690,12 @@ term_osc52_request(int regname)
     long	elapsed = 0;
 #endif
 
+    if (!p_osc52read)
+    {
+	emsg(_(e_osc52_clipboard_reading_is_disabled_by_osc52read));
+	return;
+    }
+
     if (!term_osc52_is_enabled() || !can_get_termresponse())
 	return;
 
@@ -6533,7 +6539,7 @@ handle_osc(char_u *tp, int len, char_u *key_name, int *slen)
 
 	    char_u savebg = *p_bg;
 #ifdef FEAT_CLIPBOARD_OSC52
-	    if (term_osc52_is_enabled()
+	    if (p_osc52read && term_osc52_is_enabled()
 		    && STRNCMP(osc_state.buf.ga_data, "\033]52;", 5) == 0)
 	    {
 		char_u *target = osc_state.buf.ga_data + 5;

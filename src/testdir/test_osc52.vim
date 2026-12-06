@@ -2,7 +2,27 @@
 
 CheckFeature osc52
 
+let s:osc52read_default = &osc52read
 let $VIMOSC52 = '1'
+set osc52read
+
+func Test_osc52_00_read_option_default()
+  call assert_false(s:osc52read_default)
+  call assert_fails('sandbox set noosc52read', 'E48:')
+endfunc
+
+func Test_osc52_01_read_disabled()
+  let save_cpm = &clipmethod
+  let save_osc52read = &osc52read
+  try
+    set clipmethod=osc52 noosc52read
+    call assert_fails('echo getreg("+")',
+          \ 'E1590: OSC 52 clipboard reading is disabled by ''osc52read'' option')
+  finally
+    let &clipmethod = save_cpm
+    let &osc52read = save_osc52read
+  endtry
+endfunc
 
 func Test_osc52_plus_bel()
   call setreg('+', 'old')
@@ -124,7 +144,7 @@ func Test_osc52_late_reply_before_shell_handoff()
     dd bs=1 count=1024 > Xosc52handoffinput
   END
   call writefile(reader, 'Xosc52handoff.sh', 'D')
-  call writefile(['set nocompatible clipmethod=osc52 t_RV= t_RF= t_u7=',
+  call writefile(['set nocompatible clipmethod=osc52 osc52read t_RV= t_RF= t_u7=',
         \ 'set lines=2 termbackgroundwait=0',
         \ 'set t_ti=START-TERMCAP t_te=STOP-TERMCAP'],
         \ 'Xosc52handoffvimrc', 'D')
@@ -208,7 +228,7 @@ func Test_osc52_delayed_reply_keeps_editor_input()
   defer delete('Xosc52latency')
   call delete('Xosc52reply')
   defer delete('Xosc52reply')
-  let vimrc = ['set nocompatible clipmethod=osc52',
+  let vimrc = ['set nocompatible clipmethod=osc52 osc52read',
         \ 'set osctimeoutlen=1000 t_RV= t_RF= t_u7=']
   call writefile(vimrc, 'Xosc52latencyvimrc', 'D')
   defer delete('Xosc52latencyvimrc')
@@ -288,7 +308,7 @@ func Test_osc52_no_reply_times_out()
 
   call delete('Xosc52noreply')
   defer delete('Xosc52noreply')
-  call writefile(['set nocompatible clipmethod=osc52',
+  call writefile(['set nocompatible clipmethod=osc52 osc52read',
         \ 'set osctimeoutlen=1000 t_RV= t_RF= t_u7='],
         \ 'Xosc52noreplyvimrc', 'D')
   defer delete('Xosc52noreplyvimrc')

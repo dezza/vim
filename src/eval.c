@@ -8421,7 +8421,7 @@ find_option_end(char_u **arg, int *scope)
     if (p[0] == 't' && p[1] == '_' && p[2] != NUL && p[3] != NUL)
 	p += 4;	    // termcap option
     else
-	while (ASCII_ISALPHA(*p))
+	while (ASCII_ISALNUM(*p))
 	    ++p;
     return p;
 }

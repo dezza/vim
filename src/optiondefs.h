@@ -1937,6 +1937,11 @@ static struct vimoption options[] =
     {"optimize",    "opt",  P_BOOL|P_VI_DEF,
 			    (char_u *)NULL, PV_NONE, NULL, NULL,
 			    {(char_u *)FALSE, (char_u *)0L} SCTX_INIT},
+#ifdef FEAT_CLIPBOARD_OSC52
+    {"osc52read",   "o52r", P_BOOL|P_VI_DEF|P_SECURE,
+			    (char_u *)&p_osc52read, PV_NONE, NULL, NULL,
+			    {(char_u *)FALSE, (char_u *)0L} SCTX_INIT},
+#endif
     {"osctimeoutlen", "ost", P_NUM|P_VI_DEF,
 			    (char_u *)&p_ost, PV_NONE, did_set_osctimeoutlen, NULL,
 			    {(char_u *)1000, (char_u *)0L} SCTX_INIT},
