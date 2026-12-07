@@ -1962,7 +1962,14 @@ A jump table for the options with a short description can be found at |Q_op|.
 	working method is used.  Supported methods are:
 		wayland		Wayland selections
 		x11		X11 selections
+		osc52		OSC 52 terminal clipboard
 		<name>		Use a clipboard provider with the given name
+
+	Selecting "osc52" explicitly enables OSC 52 writes, regardless of
+	|$VIMOSC52|.  Without this selection, |$VIMOSC52| must be "1" or "2"
+	for OSC 52 writes to be enabled.  Explicitly selecting "osc52" also
+	allows clipboard reads when 'osc52read' is enabled; reads remain disabled
+	by default unless |$VIMOSC52| is "2".
 
 	Note: This option is ignored when either the GUI is running or if Vim
 	is run on a system without Wayland or X11 support, such as Windows or
@@ -6698,12 +6705,18 @@ A jump table for the options with a short description can be found at |Q_op|.
 'osc52read' 'o52r'	boolean (default off)
 				global
 				{only when the |+osc52| feature is included}
-	When enabled, Vim requests the terminal clipboard contents when reading
-	the "+" or "*" register.  When disabled, reading either register with
-	the native OSC 52 clipboard method gives E1590.
-	The |$VIMOSC52| environment variable can set the startup defaults:
-	"1" enables OSC 52 clipboard writes, and "2" also enables clipboard
-	reads.  This does not override an explicit setting of 'osc52read'.
+	Enables "+" and "*" reads from the terminal emulator's host clipboard
+	via |osc52|, even over SSH.
+	Unless 'osc52read' is explicitly set, |$VIMOSC52| provides a startup
+	fallback: "1" enables writes, "2" also enables reads (default off),
+	incl. by remote programs over SSH.  See |osc52|.
+
+	Security: Follows the convention of disabling clipboard reads by default.
+	Unauthorized native OSC 52 clipboard reads give E1590.
+
+	Recommended: OSC 52 writes with bracketed paste (|<S-Insert>|) retain
+	remote clipboard integration without enabling reads, at the cost of
+	clipboard register reads, including "+p and "*p.
 
 	Reading the clipboard over SSH can wait for a terminal response.  As an
 	alternative, use the terminal's bracketed paste command, which sends the

@@ -380,15 +380,25 @@ get_register(
     int		name,
     int		copy)	// make a copy, if FALSE make register empty.
 {
+    return get_register_ex(name, copy, TRUE);
+}
+
+    void *
+get_register_ex(
+    int		name,
+    int		copy,
+    int		fetch UNUSED)
+{
     yankreg_T	*reg;
     int		i;
 
 #ifdef FEAT_CLIPBOARD_PROVIDER
-    call_clip_provider_request(name);
+    if (fetch)
+	call_clip_provider_request(name);
 #endif
 #if defined(HAVE_CLIPMETHOD) \
 	&& (defined(FEAT_CLIPBOARD) || defined(FEAT_CLIPBOARD_OSC52))
-    if (clipmethod != CLIPMETHOD_PROVIDER)
+    if (fetch && clipmethod != CLIPMETHOD_PROVIDER)
     {
 	// When Visual area changed, may have to update selection.  Obtain the
 	// selection too.
@@ -406,7 +416,8 @@ get_register(
 	}
     }
 #elif defined(FEAT_CLIPBOARD_OSC52_TINY)
-    may_get_osc52_register(name);
+    if (fetch)
+	may_get_osc52_register(name);
 #endif
 
     get_yank_register(name, 0);
@@ -1831,17 +1842,36 @@ do_put(
     may_get_osc52_register(regname);
 #endif
 #ifdef HAVE_CLIPMETHOD
-    adjust_clip_reg(&regname);
+    if (!(flags & PUT_CLIP_FETCHED))
+	adjust_clip_reg(&regname);
 #endif
 #ifdef FEAT_CLIPBOARD_PROVIDER
     inc_clip_provider();
-    call_clip_provider_request(regname);
+    if (!(flags & PUT_CLIP_FETCHED))
+	call_clip_provider_request(regname);
 #endif
 #if defined(HAVE_CLIPMETHOD) \
 	&& (defined(FEAT_CLIPBOARD) || defined(FEAT_CLIPBOARD_OSC52))
-    if (clipmethod != CLIPMETHOD_PROVIDER)
-	// Adjust register name for "unnamed" in 'clipboard'.
-	(void)may_get_selection(regname);
+    if (!(flags & PUT_CLIP_FETCHED) && clipmethod != CLIPMETHOD_PROVIDER)
+    {
+# ifdef FEAT_CLIPBOARD_OSC52
+	if (clipmethod == CLIPMETHOD_OSC52
+		&& (regname == '*' || regname == '+'))
+	{
+	    if (clip_get_selection(regname == '+' ? &clip_plus : &clip_star)
+								      == FAIL
+		    || clipmethod != CLIPMETHOD_OSC52)
+	    {
+# ifdef FEAT_CLIPBOARD_PROVIDER
+		dec_clip_provider();
+# endif
+		return;
+	    }
+	}
+	else
+# endif
+	    (void)may_get_selection(regname);
+    }
 #endif
 
     // Remove any preinserted text (issue #19329)
@@ -2958,8 +2988,8 @@ dnd_yank_drag_data(char_u *str, long len)
  * Used for getregtype()
  * Returns MAUTO for error.
  */
-    char_u
-get_reg_type(int regname, long *reglen)
+    static char_u
+get_reg_type_internal(int regname, long *reglen, int fetch UNUSED)
 {
     switch (regname)
     {
@@ -2978,14 +3008,22 @@ get_reg_type(int regname, long *reglen)
     }
 
 #ifdef FEAT_CLIPBOARD_OSC52_TINY
-    may_get_osc52_register(regname);
+    if (fetch)
+	may_get_osc52_register(regname);
 #endif
 #ifdef FEAT_CLIPBOARD_PROVIDER
-    call_clip_provider_request(regname);
+    if (fetch)
+	call_clip_provider_request(regname);
 #endif
 #if defined(FEAT_CLIPBOARD)
     if (clipmethod != CLIPMETHOD_PROVIDER)
-	regname = may_get_selection(regname);
+    {
+	if (fetch)
+	    regname = may_get_selection(regname);
+	else if ((regname == '*' && !clip_star.available)
+		|| (regname == '+' && !clip_plus.available))
+	    regname = 0;
+    }
 #endif
 
     if (regname != NUL && !valid_yank_reg(regname, FALSE))
@@ -3001,6 +3039,27 @@ get_reg_type(int regname, long *reglen)
     }
     return MAUTO;
 }
+
+    char_u
+get_reg_type(int regname, long *reglen)
+{
+    return get_reg_type_internal(regname, reglen, TRUE);
+}
+
+#if defined(FEAT_EVAL)
+    char_u
+get_reg_type_cached(int regname, long *reglen)
+{
+# if defined(FEAT_CLIPBOARD_OSC52_TINY)
+    return get_reg_type_internal(regname, reglen, FALSE);
+# elif defined(FEAT_CLIPBOARD_OSC52)
+    return get_reg_type_internal(regname, reglen,
+					    clipmethod != CLIPMETHOD_OSC52);
+# else
+    return get_reg_type_internal(regname, reglen, TRUE);
+# endif
+}
+#endif
 
 #if defined(FEAT_EVAL)
 /*

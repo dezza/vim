@@ -46,6 +46,7 @@ int safe_vgetc(void);
 int plain_vgetc(void);
 int vpeekc(void);
 int vpeekc_nomap(void);
+int osc52_input_pending(void);
 int vpeekc_any(void);
 int char_avail(void);
 void f_getchar(typval_T *argvars, typval_T *rettv);

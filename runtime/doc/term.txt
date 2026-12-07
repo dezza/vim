@@ -1,4 +1,4 @@
-*term.txt*	For Vim version 9.2.  Last change: 2026 Nov 02
+*term.txt*	For Vim version 9.2.  Last change: 2026 Dec 06
 
 
 		  VIM REFERENCE MANUAL	  by Bram Moolenaar
@@ -20,6 +20,7 @@ NOTE: Most of this is not used when running the |GUI|.
 3. Window size			|window-size|
 4. Slow and fast terminals	|slow-fast-terminal|
 5. Using the mouse		|mouse-using|
+6. OSC 52 clipboard		|osc52|
 
 ==============================================================================
 1. Startup						*startup-terminal*
@@ -1227,4 +1228,49 @@ To swap the meaning of the left and right mouse buttons: >
 	:noremap!	<RightDrag>	<LeftDrag>
 	:noremap!	<RightRelease>	<LeftRelease>
 <
+
+==============================================================================
+6. OSC 52 clipboard					*osc52*
+
+OSC 52 allows Vim to copy text to, and optionally read text from, the
+terminal's system clipboard.  The terminal must support OSC 52 and allow
+clipboard access.
+
+The $VIMOSC52 environment variable controls the default access. *$VIMOSC52*
+To enable clipboard writes only: >
+
+	$ VIMOSC52=1 vim
+<
+To also enable clipboard reads by default: >
+
+	$ VIMOSC52=2 vim
+<
+An explicit 'osc52read' setting in the vimrc or on the command line takes
+precedence over the read default.
+
+To pass the variable to a remote host, add this to the SSH client config
+(usually ~/.ssh/config or ~/.config/ssh/config): >
+
+	Host myserver
+	    SendEnv VIMOSC52
+<
+Start the connection with the desired value: >
+
+	$ VIMOSC52=2 ssh myserver
+<
+The SSH server must also permit this variable with "AcceptEnv VIMOSC52" in
+sshd_config.  Only do this for hosts you trust; a remote program can request
+the local clipboard when reads are enabled.  Unlike "X11Forwarding" in the
+SSH config, this only enables clipboard access.
+
+Alternatively, explicitly select the OSC 52 method in Vim:
+
+>
+	set clipmethod=osc52
+	set osc52read
+<
+
+Explicitly selecting "osc52" enables writes.  Reads still require
+'osc52read' to be enabled.  See |'clipmethod'| and |'osc52read'|.
+
  vim:tw=78:ts=8:noet:ft=help:norl:

@@ -912,6 +912,12 @@
 # define FEAT_CLIPBOARD
 #endif
 
+#if defined(FEAT_NORMAL) && defined(FEAT_CLIPBOARD_OSC52)
+# ifndef FEAT_CLIPBOARD
+#  define FEAT_CLIPBOARD
+# endif
+#endif
+
 #ifdef FEAT_GUI
 # ifndef FEAT_CLIPBOARD
 #  define FEAT_CLIPBOARD

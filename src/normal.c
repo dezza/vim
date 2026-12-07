@@ -7491,6 +7491,17 @@ nv_put_opt(cmdarg_T *cap, int fix_indent)
 #ifdef HAVE_CLIPMETHOD
 	adjust_clip_reg(&regname);
 #endif
+#ifdef FEAT_CLIPBOARD_OSC52
+	if (clipmethod == CLIPMETHOD_OSC52
+		&& (regname == '*' || regname == '+'))
+	{
+	    if (clip_get_selection(regname == '+' ? &clip_plus : &clip_star)
+								      == FAIL
+		    || clipmethod != CLIPMETHOD_OSC52)
+		return;
+	    flags |= PUT_CLIP_FETCHED;
+	}
+#endif
 	if (regname == 0 || regname == '"'
 		|| VIM_ISDIGIT(regname) || regname == '-'
 #ifdef FEAT_CLIPBOARD
@@ -7501,7 +7512,8 @@ nv_put_opt(cmdarg_T *cap, int fix_indent)
 	{
 	    // The delete is going to overwrite the register we want to
 	    // put, save it first.
-	    reg1 = get_register(regname, TRUE);
+	    reg1 = get_register_ex(regname, TRUE,
+					     !(flags & PUT_CLIP_FETCHED));
 	}
 
 #ifdef FEAT_FOLDING
@@ -7527,7 +7539,8 @@ nv_put_opt(cmdarg_T *cap, int fix_indent)
 	{
 	    // Delete probably changed the register we want to put, save
 	    // it first. Then put back what was there before the delete.
-	    reg2 = get_register(regname, FALSE);
+	    reg2 = get_register_ex(regname, FALSE,
+					     !(flags & PUT_CLIP_FETCHED));
 	    put_register(regname, reg1);
 	}
 

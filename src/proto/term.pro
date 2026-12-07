@@ -103,5 +103,5 @@ int sync_output_active(void);
 void term_set_sync_output(int flags);
 // vim: ft=c
 bool term_osc52_is_enabled(void);
-void term_osc52_request(int regname);
+int term_osc52_request(int regname);
 void term_osc52_send(const char *selection, const char_u *payload, size_t len);

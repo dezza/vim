@@ -2101,7 +2101,7 @@ clip_free_selection(Clipboard_T *cbd)
 /*
  * Get the selected text and put it in register '*' or '+'.
  */
-    void
+int
 clip_get_selection(Clipboard_T *cbd)
 {
     yankreg_T	*old_y_previous, *old_y_current;
@@ -2119,8 +2119,7 @@ clip_get_selection(Clipboard_T *cbd)
     // OSC52 clipboard inserts straight to '*' or '+' via term response.
     if (clipmethod == CLIPMETHOD_OSC52 && !is_clipboard_needs_update())
     {
-	term_osc52_request(cbd == &clip_plus ? '+' : '*');
-	return;
+        return term_osc52_request(cbd == &clip_plus ? '+' : '*');
     }
 #endif
 
@@ -2130,7 +2129,7 @@ clip_get_selection(Clipboard_T *cbd)
 		&& get_y_register(PLUS_REGISTER)->y_array != NULL)
 		|| (cbd == &clip_star
 		    && get_y_register(STAR_REGISTER)->y_array != NULL))
-	    return;
+	    return OK;
 
 	// Avoid triggering autocmds such as TextYankPost.
 	block_autocmds();
@@ -2177,13 +2176,14 @@ clip_get_selection(Clipboard_T *cbd)
 	// If current data offer has not changed, then do nothing, the clipboard
 	// register should be up to date.
 	if (clipmethod == CLIPMETHOD_WAYLAND && !clip_wl_need_request(cbd))
-	    return;
+	    return OK;
 # endif
 	clip_free_selection(cbd);
 
 	// Try to get selected text from another window
 	clip_gen_request_selection(cbd);
     }
+    return OK;
 }
 
 /*
@@ -3187,7 +3187,13 @@ choose_clipmethod(bool use_env_default)
     // use their way of accessing the clipboard. This is unless we are using the
     // clipboard provider
 #  ifdef FEAT_CLIPBOARD_PROVIDER
-    if (method != CLIPMETHOD_PROVIDER)
+    if (method != CLIPMETHOD_PROVIDER
+#   if defined(FEAT_CLIPBOARD_OSC52) && defined(UNIX)
+	    && method != CLIPMETHOD_OSC52
+#   endif
+	    )
+#  elif defined(FEAT_CLIPBOARD_OSC52) && defined(UNIX)
+    if (method != CLIPMETHOD_OSC52)
 #  endif
     {
 	method = CLIPMETHOD_NONE;

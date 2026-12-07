@@ -1629,7 +1629,11 @@ init_term_props(int all)
 #ifdef FEAT_CLIPBOARD_OSC52
 static unsigned osc52_response_count[2] = {0, 0};
 static bool osc52_pending[2] = {FALSE, FALSE};
+static yankreg_T *osc52_destination[2] = {NULL, NULL};
 static bool osc52_quarantine[2] = {FALSE, FALSE};
+#ifdef ELAPSED_FUNC
+static elapsed_T osc52_quarantine_start[2];
+#endif
 static bool osc52_defaults_initialized = FALSE;
 
     static int
@@ -1660,13 +1664,23 @@ term_osc52_is_enabled(void)
     return mode != 0;
 }
 
+    static bool
+term_osc52_read_is_enabled(void)
+{
+#ifdef HAVE_CLIPMETHOD
+    return clipmethod == CLIPMETHOD_OSC52 || term_osc52_is_enabled();
+#else
+    return term_osc52_is_enabled();
+#endif
+}
+
     static void
-osc52_clear_register(int regname)
+osc52_clear_register(yankreg_T *destination)
 {
     yankreg_T *old_y_current = get_y_current();
     yankreg_T *old_y_previous = get_y_previous();
 
-    get_yank_register(regname, TRUE);
+    set_y_current(destination);
     free_yank_all();
     get_y_current()->y_size = 0;
     set_y_previous(old_y_previous);
@@ -1694,8 +1708,15 @@ term_osc52_send(const char *selection, const char_u *payload, size_t len)
     char_u	*b64;
     char	*msg;
 
+#ifdef HAVE_CLIPMETHOD
+    // Explicitly selecting the native backend opts into writes without
+    // requiring the environment variable used for automatic detection.
+    if (clipmethod != CLIPMETHOD_OSC52 && !term_osc52_is_enabled())
+	return;
+#else
     if (!term_osc52_is_enabled())
 	return;
+#endif
 
     b64 = base64_encode_bytes(payload, len);
     if (b64 == NULL)
@@ -1712,7 +1733,7 @@ term_osc52_send(const char *selection, const char_u *payload, size_t len)
     }
 }
 
-    void
+    int
 term_osc52_request(int regname)
 {
     int		idx = regname == '*' ? 0 : 1;
@@ -1721,6 +1742,9 @@ term_osc52_request(int regname)
     long	remaining;
     char	*msg;
     bool	received;
+    yankreg_T	*old_y_current;
+    yankreg_T	*old_y_previous;
+    yankreg_T	*destination;
 #ifdef ELAPSED_FUNC
     elapsed_T	start_tv;
 #else
@@ -1730,11 +1754,22 @@ term_osc52_request(int regname)
     if (!p_osc52read)
     {
 	emsg(_(e_osc52_clipboard_reading_is_disabled_by_osc52read));
-	return;
+	return FAIL;
     }
 
-    if (!term_osc52_is_enabled() || !can_get_termresponse())
-	return;
+    if (!term_osc52_read_is_enabled() || !can_get_termresponse())
+	return FAIL;
+
+    // A reentrant read must not take ownership of an outstanding response.
+    if (osc52_pending[idx])
+	return FAIL;
+
+    old_y_current = get_y_current();
+    old_y_previous = get_y_previous();
+    get_yank_register(regname, TRUE);
+    destination = get_y_current();
+    set_y_previous(old_y_previous);
+    set_y_current(old_y_current);
 
     if (p_ost < timeout)
 	timeout = p_ost;
@@ -1744,38 +1779,38 @@ term_osc52_request(int regname)
     // mistaken for the next request's response.
     if (osc52_quarantine[idx])
     {
-#ifdef ELAPSED_FUNC
-	ELAPSED_INIT(start_tv);
-#else
+#ifndef ELAPSED_FUNC
 	elapsed = 0;
 #endif
 	while (!got_int)
 	{
 #ifdef ELAPSED_FUNC
-	    remaining = timeout - ELAPSED_FUNC(start_tv);
+	    remaining = timeout - ELAPSED_FUNC(osc52_quarantine_start[idx]);
 #else
 	    remaining = timeout - elapsed;
 #endif
-	    if (remaining <= 0 || vpeekc_nomap() != NUL)
+	    if (remaining <= 0 || osc52_input_pending()
+		    || !osc52_quarantine[idx])
 		break;
 	    ui_delay(remaining < 10 ? remaining : 10, FALSE);
 #ifndef ELAPSED_FUNC
 	    elapsed += 10;
 #endif
 	}
-	if (got_int || vpeekc_nomap() != NUL)
-	    return;
+	if (got_int || osc52_input_pending())
+	    return FAIL;
 	osc52_quarantine[idx] = FALSE;
     }
 
-    if (got_int || vpeekc_nomap() != NUL)
-	return;
+    if (got_int || osc52_input_pending())
+	return FAIL;
 
     count = osc52_response_count[idx];
     msg = osc52_msg(regname == '*' ? "p" : "c", "?");
     if (msg == NULL)
-	return;
+	return FAIL;
 
+    osc52_destination[idx] = destination;
     osc52_pending[idx] = TRUE;
 #ifdef FEAT_TERMRESPONSE
     termrequest_sent(&osc52_status[idx]);
@@ -1786,6 +1821,8 @@ term_osc52_request(int regname)
 
 #ifdef ELAPSED_FUNC
     ELAPSED_INIT(start_tv);
+#else
+    elapsed = 0;
 #endif
 
     while (!got_int && count == osc52_response_count[idx])
@@ -1799,7 +1836,7 @@ term_osc52_request(int regname)
 	    break;
 
 	// Let Vim process pending user input instead of waiting for the timeout.
-	if (vpeekc_nomap() != NUL)
+	if (osc52_input_pending())
 	    break;
 	if (got_int || count != osc52_response_count[idx])
 	    break;
@@ -1823,9 +1860,14 @@ term_osc52_request(int regname)
     {
 	// Do not return old, cached register contents as if they were read
 	// from the terminal.
-	osc52_clear_register(regname);
+	osc52_clear_register(osc52_destination[idx]);
 	osc52_quarantine[idx] = TRUE;
+#ifdef ELAPSED_FUNC
+	ELAPSED_INIT(osc52_quarantine_start[idx]);
+#endif
     }
+    osc52_destination[idx] = NULL;
+    return received ? OK : FAIL;
 }
 
     static void
@@ -1880,7 +1922,7 @@ handle_osc52_read(int regname, char_u *b64)
     old_y_current = get_y_current();
     old_y_previous = get_y_previous();
 
-    get_yank_register(regname, TRUE);
+    set_y_current(osc52_destination[idx]);
     free_yank_all();
     str_to_reg(get_y_current(), MAUTO, str, len, 0L, FALSE);
 
@@ -6629,7 +6671,7 @@ handle_osc(char_u *tp, int len, char_u *key_name, int *slen)
 
 	    char_u savebg = *p_bg;
 #ifdef FEAT_CLIPBOARD_OSC52
-	    if (p_osc52read && term_osc52_is_enabled()
+	    if (p_osc52read && term_osc52_read_is_enabled()
 		    && STRNCMP(osc_state.buf.ga_data, "\033]52;", 5) == 0)
 	    {
 		char_u *target = osc_state.buf.ga_data + 5;

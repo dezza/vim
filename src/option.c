@@ -734,6 +734,11 @@ set_init_1(int clean_arg)
      */
     set_options_default(0);
 
+#ifdef FEAT_CLIPBOARD_OSC52
+    // Apply the environment default before --cmd and startup scripts run.
+    (void)term_osc52_is_enabled();
+#endif
+
 #ifdef UNIX
     set_init_xdg_rtp();
     set_init_restricted_mode();

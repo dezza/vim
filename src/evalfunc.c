@@ -11627,7 +11627,7 @@ f_getreginfo(typval_T *argvars, typval_T *rettv)
     if (dict_add_list(dict, "regcontents", list) == FAIL)
 	list_unref(list);
 
-    switch (get_reg_type(regname, &reglen))
+    switch (get_reg_type_cached(regname, &reglen))
     {
 	case MLINE:
 	    buf[0] = 'V';

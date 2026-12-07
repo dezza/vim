@@ -28,7 +28,7 @@ void clip_x11_set_selection(Clipboard_T *cbd);
 void yank_cut_buffer0(Display *dpy, Clipboard_T *cbd);
 void x11_export_final_selection(void);
 void clip_free_selection(Clipboard_T *cbd);
-void clip_get_selection(Clipboard_T *cbd);
+int clip_get_selection(Clipboard_T *cbd);
 void clip_yank_selection(int type, char_u *str, long len, Clipboard_T *cbd);
 int clip_convert_selection_offset(char_u **str, long_u *len, int offset, Clipboard_T *cbd);
 int clip_convert_selection(char_u **str, long_u *len, Clipboard_T *cbd);

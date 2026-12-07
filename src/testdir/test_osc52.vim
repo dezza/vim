@@ -24,6 +24,40 @@ func Test_osc52_01_read_disabled()
   endtry
 endfunc
 
+func Test_osc52_visual_put_read_disabled()
+  let save_cpm = &clipmethod
+  let save_read = &osc52read
+  try
+    set clipmethod=osc52 noosc52read
+    new
+    call setline(1, 'original text')
+    call assert_fails('normal! 0v$"+p',
+          \ 'E1590: OSC 52 clipboard reading is disabled by ''osc52read'' option')
+    call assert_equal(['original text'], getline(1, '$'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+    let &osc52read = save_read
+  endtry
+endfunc
+
+func Test_osc52_normal_put_read_disabled()
+  let save_cpm = &clipmethod
+  let save_read = &osc52read
+  try
+    set clipmethod=osc52 noosc52read
+    new
+    call setline(1, 'original text')
+    call assert_fails('normal! "+p',
+          \ 'E1590: OSC 52 clipboard reading is disabled by ''osc52read'' option')
+    call assert_equal(['original text'], getline(1, '$'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+    let &osc52read = save_read
+  endtry
+endfunc
+
 func Test_osc52_environment_read_default()
   let save_env = $VIMOSC52
   let result_file = 'Xosc52env'
@@ -39,9 +73,17 @@ func Test_osc52_environment_read_default()
     call system(GetVimCommand() .. ' -es -S ' .. script_file)
     call assert_equal(['1'], readfile(result_file))
 
+    call system(GetVimCommand() .. ' --cmd "set clipmethod=osc52" -es -S '
+          \ .. script_file)
+    call assert_equal(['1'], readfile(result_file))
+
     call system(GetVimCommand() .. ' --cmd "set noosc52read" -es -S '
           \ .. script_file)
     call assert_equal(['0'], readfile(result_file))
+
+    call system(GetVimCommand() .. ' --cmd "set osc52read" -es -S '
+          \ .. script_file)
+    call assert_equal(['1'], readfile(result_file))
 
     call writefile(['set noosc52read',
           \ 'call writefile([string(&osc52read)], "' .. result_file .. '")',
@@ -61,56 +103,115 @@ func Test_osc52_environment_read_default()
   endtry
 endfunc
 
+" Unsolicited replies must not change the last-yanked clipboard register.
+" Read it through the unnamed register to avoid issuing an OSC 52 query.
 func Test_osc52_plus_bel()
-  set osc52read
-  call setreg('+', 'old')
-  call feedkeys("\<Esc>]52;c;aGVsbG8=\x07", 'Lx!')
-  call assert_equal('old', getreg('+'))
+  let save_cpm = &clipmethod
+  try
+    set clipmethod=osc52 osc52read
+    new
+    call setline(1, 'old')
+    normal! 0"+y$
+    call assert_equal('old', getreg('"'))
+    call feedkeys("\<Esc>]52;c;aGVsbG8=\x07", 'Lx!')
+    call assert_equal('old', getreg('"'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+  endtry
 endfunc
 
 func Test_osc52_star_bel()
-  set osc52read
-  call setreg('*', 'old')
-  call feedkeys("\<Esc>]52;p;d29ybGQ=\x07", 'Lx!')
-  call assert_equal('old', getreg('*'))
+  let save_cpm = &clipmethod
+  try
+    set clipmethod=osc52 osc52read
+    new
+    call setline(1, 'old')
+    normal! 0"*y$
+    call feedkeys("\<Esc>]52;p;d29ybGQ=\x07", 'Lx!')
+    call assert_equal('old', getreg('"'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+  endtry
 endfunc
 
 func Test_osc52_st_terminator()
-  set osc52read
-  call setreg('+', 'old')
-  call feedkeys("\<Esc>]52;c;aGk=\<Esc>\\", 'Lx!')
-  call assert_equal('old', getreg('+'))
+  let save_cpm = &clipmethod
+  try
+    set clipmethod=osc52 osc52read
+    new
+    call setline(1, 'old')
+    normal! 0"+y$
+    call feedkeys("\<Esc>]52;c;aGk=\<Esc>\\", 'Lx!')
+    call assert_equal('old', getreg('"'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+  endtry
 endfunc
 
 func Test_osc52_empty_clears()
-  set osc52read
-  call setreg('+', 'old')
-  call feedkeys("\<Esc>]52;c;\x07", 'Lx!')
-  call assert_equal('old', getreg('+'))
+  let save_cpm = &clipmethod
+  try
+    set clipmethod=osc52 osc52read
+    new
+    call setline(1, 'old')
+    normal! 0"+y$
+    call feedkeys("\<Esc>]52;c;\x07", 'Lx!')
+    call assert_equal('old', getreg('"'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+  endtry
 endfunc
 
 func Test_osc52_invalid_preserves()
-  set osc52read
-  call setreg('+', 'keep')
-  call feedkeys("\<Esc>]52;c;!!!\x07", 'Lx!')
-  call assert_equal('keep', getreg('+'))
+  let save_cpm = &clipmethod
+  try
+    set clipmethod=osc52 osc52read
+    new
+    call setline(1, 'keep')
+    normal! 0"+y$
+    call feedkeys("\<Esc>]52;c;!!!\x07", 'Lx!')
+    call assert_equal('keep', getreg('"'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+  endtry
 endfunc
 
 func Test_osc52_multiline()
-  set osc52read
-  call setreg('+', 'keep')
-  call feedkeys("\<Esc>]52;c;bGluZTEKbGluZTIK\x07", 'Lx!')
-  call assert_equal('keep', getreg('+'))
+  let save_cpm = &clipmethod
+  try
+    set clipmethod=osc52 osc52read
+    new
+    call setline(1, 'keep')
+    normal! 0"+y$
+    call feedkeys("\<Esc>]52;c;bGluZTEKbGluZTIK\x07", 'Lx!')
+    call assert_equal('keep', getreg('"'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+  endtry
 endfunc
 
 func Test_osc52_fragmented_response()
-  set osc52read
-  call setreg('+', 'old')
-  call feedkeys("\<Esc>]52;c;aGVs", 'Lx!')
-  " No terminator yet: nothing may be imported.
-  call assert_equal('old', getreg('+'))
-  call feedkeys("bG8=\x07", 'Lx!')
-  call assert_equal('old', getreg('+'))
+  let save_cpm = &clipmethod
+  try
+    set clipmethod=osc52 osc52read
+    new
+    call setline(1, 'old')
+    normal! 0"+y$
+    call feedkeys("\<Esc>]52;c;aGVs", 'Lx!')
+    " No terminator yet: nothing may be imported.
+    call assert_equal('old', getreg('"'))
+    call feedkeys("bG8=\x07", 'Lx!')
+    call assert_equal('old', getreg('"'))
+  finally
+    bwipe!
+    let &clipmethod = save_cpm
+  endtry
 endfunc
 
 func Test_osc52_preserves_current_register()
@@ -161,6 +262,33 @@ func Test_osc52_clipmethod_selected()
     endif
   finally
     let &clipmethod = save_cpm
+  endtry
+endfunc
+
+func Osc52WriteOutput(state, channel, msg)
+  let a:state.output ..= a:msg
+endfunc
+
+func Test_osc52_explicit_method_enables_write()
+  CheckUnix
+  CheckFeature job
+  if !exists('&clipmethod')
+    throw 'Skipped: clipmethod option not supported'
+  endif
+
+  let cmd = substitute(GetVimCommand(), '--not-a-term', '', '')
+        \ .. ' --cmd "set clipmethod=osc52"'
+        \ .. ' -c "call setreg(''+'', ''explicit'')" -c qall!'
+  let state = #{output: ''}
+  let job = job_start(cmd, #{pty: 1, out_mode: 'raw',
+        \ env: #{TERM: 'xterm', VIMOSC52: ''},
+        \ out_cb: function('Osc52WriteOutput', [state])})
+  try
+    call WaitForAssert({-> assert_equal('dead', job_status(job))})
+    call assert_equal(0, job_info(job).exitval)
+    call assert_match("\e]52;c;ZXhwbGljaXQ=\x07", state.output)
+  finally
+    call job_stop(job, 'kill')
   endtry
 endfunc
 
@@ -260,7 +388,7 @@ func Osc52LatencyReply(state, channel)
   call ch_sendraw(a:channel, "\<Esc>]52;c;bGF0ZS1yZXBseQ==\x07")
   let a:state.quit_timer = timer_start(100,
         \ {-> ch_sendraw(a:channel,
-        \ ":let $VIMOSC52 = ''\<CR>:call writefile([getreg('+')], 'Xosc52reply')\<CR>:qall!\<CR>")})
+        \ ":set clipmethod=\<CR>:let $VIMOSC52 = ''\<CR>:call writefile([getreg('+')], 'Xosc52reply')\<CR>:qall!\<CR>")})
 endfunc
 
 func Test_osc52_delayed_reply_keeps_editor_input()
@@ -289,7 +417,7 @@ func Test_osc52_delayed_reply_keeps_editor_input()
         \ input_timer: -1, input_poll_timer: -1,
         \ reply_timer: -1, quit_timer: -1}
   let job = job_start(cmd, #{pty: 1, out_mode: 'raw',
-        \ env: #{TERM: 'xterm', COLORFGBG: '', VIMOSC52: '1'},
+        \ env: #{TERM: 'xterm', COLORFGBG: '', VIMOSC52: ''},
         \ out_cb: function('Osc52LatencyOutput', [state])})
   try
     call WaitForAssert({-> assert_equal('dead', job_status(job))})
@@ -334,6 +462,157 @@ func Test_osc52_delayed_reply_keeps_editor_input()
     if state.quit_timer > 0
       call timer_stop(state.quit_timer)
     endif
+    call job_stop(job, 'kill')
+  endtry
+endfunc
+
+func Osc52SwitchOutput(state, channel, msg)
+  let a:state.output ..= a:msg
+  if !a:state.queried && stridx(a:state.output, "\e]52;c;?\x07") >= 0
+    let a:state.queried = 1
+    let a:state.timer = timer_start(50,
+          \ {-> ch_sendraw(a:channel, "\<Esc>]52;c;cmVwbHk=\x07")})
+  endif
+endfunc
+
+func Osc52OtherResponseOutput(state, channel, msg)
+  let a:state.output ..= a:msg
+  if !a:state.queried && stridx(a:state.output, "\e]52;c;?\x07") >= 0
+    let a:state.queried = 1
+    call ch_sendraw(a:channel, "\e]999;notification\x07")
+    let a:state.timer = timer_start(30,
+          \ {-> ch_sendraw(a:channel, "\e]52;c;cmVwbHk=\x07")})
+  endif
+endfunc
+
+" An unrelated OSC notification must not abort an outstanding read.
+func Test_osc52_other_response_during_read()
+  CheckUnix
+  CheckFeature job
+  CheckFeature timers
+  CheckFeature termresponse
+  call writefile(['set nocompatible clipmethod=osc52 osc52read',
+        \ 'set t_RV= t_RF= t_u7='], 'Xosc52othervimrc', 'D')
+  defer delete('Xosc52otherresult')
+  call delete('Xosc52otherresult')
+  let cmd = substitute(GetVimCommand('Xosc52othervimrc'), '--not-a-term', '', '')
+        \ .. ' -c "call writefile([getreg(''+'')], ''Xosc52otherresult'')"'
+        \ .. ' -c "qall!"'
+  let state = #{output: '', queried: 0, timer: -1}
+  let job = job_start(cmd, #{pty: 1, out_mode: 'raw',
+        \ env: #{TERM: 'xterm', COLORFGBG: '', VIMOSC52: '1'},
+        \ out_cb: function('Osc52OtherResponseOutput', [state])})
+  try
+    call WaitForAssert({-> assert_equal('dead', job_status(job))})
+    call assert_equal(0, job_info(job).exitval)
+    call assert_true(state.queried)
+    call assert_true(filereadable('Xosc52otherresult'))
+    if filereadable('Xosc52otherresult')
+      call assert_equal(['reply'], readfile('Xosc52otherresult'))
+    endif
+  finally
+    if state.timer > 0
+      call timer_stop(state.timer)
+    endif
+    call job_stop(job, 'kill')
+  endtry
+endfunc
+
+" A backend change during a request must not redirect its reply to register 0.
+func Test_osc52_pending_backend_switch()
+  CheckUnix
+  CheckFeature job
+  CheckFeature timers
+  CheckFeature termresponse
+
+  let lines =<< trim END
+    set nocompatible clipmethod=osc52 osc52read
+    set osctimeoutlen=1000 t_RV= t_RF= t_u7=
+    func SwitchBackend(timer)
+      set clipmethod=
+      call setreg('0', 'sentinel')
+      call writefile([v:clipmethod], 'Xosc52switched')
+    endfunc
+  END
+  call writefile(lines, 'Xosc52switchvimrc', 'D')
+  defer delete('Xosc52switched')
+  defer delete('Xosc52switchresult')
+  call delete('Xosc52switched')
+  call delete('Xosc52switchresult')
+  let cmd = substitute(GetVimCommand('Xosc52switchvimrc'),
+        \ '--not-a-term', '', '')
+        \ .. ' -c "call timer_start(10, function(''SwitchBackend''))"'
+        \ .. ' -c "let g:result = getreg(''+'')"'
+        \ .. ' -c "call writefile([getreg(''0''), g:result], ''Xosc52switchresult'')"'
+        \ .. ' -c "qall!"'
+  let state = #{output: '', queried: 0, timer: -1}
+  let job = job_start(cmd, #{pty: 1, out_mode: 'raw',
+        \ env: #{TERM: 'xterm', COLORFGBG: '', VIMOSC52: '1'},
+        \ out_cb: function('Osc52SwitchOutput', [state])})
+  try
+    call WaitForAssert({-> assert_equal('dead', job_status(job))})
+    call assert_equal(0, job_info(job).exitval)
+    call assert_true(state.queried)
+    call assert_true(filereadable('Xosc52switched'))
+    if filereadable('Xosc52switched')
+      call assert_equal(['none'], readfile('Xosc52switched'))
+    endif
+    call assert_true(filereadable('Xosc52switchresult'))
+    if filereadable('Xosc52switchresult')
+      let result = readfile('Xosc52switchresult')
+      call assert_equal('sentinel', result[0])
+      " With OSC52-only, VIMOSC52=1 still permits the in-flight response;
+      " other builds may fall back to the local register after the switch.
+      call assert_true(index(['sentinel', 'reply'], result[1]) >= 0)
+    endif
+  finally
+    if state.timer > 0
+      call timer_stop(state.timer)
+    endif
+    call job_stop(job, 'kill')
+  endtry
+endfunc
+
+func Osc52ReginfoOutput(state, channel, msg)
+  let a:state.output ..= a:msg
+  let query_count = len(split(a:state.output, "\e]52;c;?\x07", 1)) - 1
+  while a:state.queries < query_count
+    let a:state.queries += 1
+    let reply = a:state.queries == 1 ? 'Zmlyc3QK' : 'c2Vjb25k'
+    call ch_sendraw(a:channel, "\<Esc>]52;c;" .. reply .. "\x07")
+  endwhile
+endfunc
+
+" getreginfo() must use one clipboard response for contents and type.
+func Test_osc52_getreginfo_snapshot()
+  CheckUnix
+  CheckFeature job
+  CheckFeature termresponse
+
+  call writefile(['set nocompatible clipmethod=osc52 osc52read',
+        \ 'set t_RV= t_RF= t_u7='], 'Xosc52infovimrc', 'D')
+  defer delete('Xosc52info')
+  call delete('Xosc52info')
+  let cmd = substitute(GetVimCommand('Xosc52infovimrc'),
+        \ '--not-a-term', '', '')
+        \ .. ' -c "let g:info = getreginfo(''+'')"'
+        \ .. ' -c "call writefile([json_encode(g:info)], ''Xosc52info'')"'
+        \ .. ' -c "qall!"'
+  let state = #{output: '', queries: 0}
+  let job = job_start(cmd, #{pty: 1, out_mode: 'raw',
+        \ env: #{TERM: 'xterm', COLORFGBG: '', VIMOSC52: '1'},
+        \ out_cb: function('Osc52ReginfoOutput', [state])})
+  try
+    call WaitForAssert({-> assert_equal('dead', job_status(job))})
+    call assert_equal(0, job_info(job).exitval)
+    call assert_equal(1, state.queries, 'one OSC 52 request')
+    call assert_true(filereadable('Xosc52info'))
+    if filereadable('Xosc52info')
+      let info = json_decode(readfile('Xosc52info')[0])
+      call assert_equal(['first'], info.regcontents)
+      call assert_equal('V', info.regtype)
+    endif
+  finally
     call job_stop(job, 'kill')
   endtry
 endfunc

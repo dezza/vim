@@ -1201,6 +1201,7 @@ extern int *dyn_libintl_nl_msg_cat_cntr;
 #define PUT_LINE_SPLIT	16	// split line for linewise register
 #define PUT_LINE_FORWARD 32	// put linewise register below Visual sel.
 #define PUT_BLOCK_INNER 64      // in block mode, do not add trailing spaces
+#define PUT_CLIP_FETCHED 128	// clipboard register was fetched before deletion
 
 // flags for set_indent()
 #define SIN_CHANGED	1	// call changed_bytes() when line changed

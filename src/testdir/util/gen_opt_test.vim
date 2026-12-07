@@ -69,7 +69,6 @@ let fontname = has('win32') ? 'fixedsys' : 'fixed'
 " For boolean options, if non-empty a fixed test will be run, otherwise skipped.
 let test_values = {
       "\ boolean options
-      \ 'osc52read': [[1], []],
       \ 'termguicolors': [
       \		has('vtp') && !has('vcon') && !has('gui_running') ? [] : [1],
       \		[]],

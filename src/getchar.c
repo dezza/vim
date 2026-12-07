@@ -2369,6 +2369,27 @@ vpeekc_nomap(void)
 }
 #endif
 
+#ifdef FEAT_CLIPBOARD_OSC52
+/* Process terminal responses without consuming queued user input. */
+    int
+osc52_input_pending(void)
+{
+    int c;
+
+    for (;;)
+    {
+	c = vpeekc_nomap();
+	if (c != K_SPECIAL || can_get_old_char() || typeahead_char != 0
+		|| !stuff_empty() || typebuf.tb_len < 3
+		|| typebuf.tb_buf[typebuf.tb_off] != K_SPECIAL
+		|| typebuf.tb_buf[typebuf.tb_off + 1] != KS_EXTRA
+		|| typebuf.tb_buf[typebuf.tb_off + 2] != KE_OSC)
+	    return c != NUL;
+	del_typebuf(3, 0);
+    }
+}
+#endif
+
 /*
  * Check if any character is available, also half an escape sequence.
  * Trick: when no typeahead found, but there is something in the typeahead
