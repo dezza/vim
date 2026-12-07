@@ -634,12 +634,17 @@ func Test_osc52_no_reply_times_out()
   call delete('Xosc52noreply')
   defer delete('Xosc52noreply')
   call writefile(['set nocompatible clipmethod=osc52 osc52read',
-        \ 'set osctimeoutlen=1000 t_RV= t_RF= t_u7='],
+        \ 'set osctimeoutlen=1000 t_RV= t_RF= t_u7=',
+        \ 'func ObserveOsc52Cached(timer)',
+        \ '  call writefile([getreg(''+'')], ''Xosc52noreplycached'')',
+        \ 'endfunc'],
         \ 'Xosc52noreplyvimrc', 'D')
   defer delete('Xosc52noreplyvimrc')
+  defer delete('Xosc52noreplycached')
   let cmd = substitute(GetVimCommand('Xosc52noreplyvimrc'),
         \ '--not-a-term', '', '')
         \ .. ' -c "call setreg(''+'', ''cached'')"'
+        \ .. ' -c "call timer_start(10, function(''ObserveOsc52Cached''))"'
         \ .. ' -c "let g:osc52_test = getreg(''+'')"'
         \ .. ' -c "let $VIMOSC52 = ''''"'
         \ .. ' -c "call writefile([g:osc52_test], ''Xosc52noreply'')"'
@@ -655,6 +660,11 @@ func Test_osc52_no_reply_times_out()
     call assert_match("\e]52;c;Y2FjaGVk\x07", state.output,
           \ 'setreg() wrote the cached value')
     call assert_true(state.queried, 'OSC 52 query was emitted')
+    call assert_true(filereadable('Xosc52noreplycached'))
+    if filereadable('Xosc52noreplycached')
+      call assert_equal(['cached'], readfile('Xosc52noreplycached'),
+            \ 'the cached + register was readable while its query was pending')
+    endif
     call assert_equal(1,
           \ len(split(state.output, "\e]52;c;?\x07", 1)) - 1,
           \ 'no reply caused a repeated query')
