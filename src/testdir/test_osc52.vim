@@ -651,6 +651,9 @@ func Test_osc52_no_reply_times_out()
   try
     call WaitForAssert({-> assert_equal('dead', job_status(job))})
     call assert_equal(0, job_info(job).exitval)
+    " setreg() stores and writes the value before getreg() asks for a read.
+    call assert_match("\e]52;c;Y2FjaGVk\x07", state.output,
+          \ 'setreg() wrote the cached value')
     call assert_true(state.queried, 'OSC 52 query was emitted')
     call assert_equal(1,
           \ len(split(state.output, "\e]52;c;?\x07", 1)) - 1,
