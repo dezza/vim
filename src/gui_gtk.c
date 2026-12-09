@@ -1415,6 +1415,8 @@ gui_mch_browsedir(
 
 # ifdef HAVE_GTK3_OVERLAY_DIALOG
 
+struct _SharedFindReplace;
+
 /* GTK3 Overlay Dialog Types
  * - Modals (textentry/dialog) take exclusive key control with nested GMainLoop.
  * - Find/Replace dialog remains part of Vim's normal event loop.
@@ -1422,7 +1424,7 @@ gui_mch_browsedir(
 typedef struct // Tracks independently active overlay dialog types
 {
     GtkWidget *modal; // Synchronous, nested GMainLoop
-    gpointer find_replace; // Integrates with main GTK loop.
+    struct _SharedFindReplace *find_replace; // Integrates with main GTK loop.
 } OverlayDialogState;
 
 typedef struct
@@ -2608,8 +2610,7 @@ find_replace_overlay_focus_cb(
 	GtkWidget *focus UNUSED,
 	gpointer data UNUSED)
 {
-    SharedFindReplace *frdp = (SharedFindReplace *)
-	overlay_dialog_state.find_replace;
+    SharedFindReplace *frdp = overlay_dialog_state.find_replace;
 
     if (frdp == NULL)
 	return;
@@ -2717,8 +2718,7 @@ find_replace_overlay_drawarea_event_cb(
 	    || overlay_dialog_state.find_replace == NULL)
 	return false;
 
-    overlay_dialog_flash_widget(
-	    ((SharedFindReplace *)overlay_dialog_state.find_replace)->dialog);
+    overlay_dialog_flash_widget(overlay_dialog_state.find_replace->dialog);
     return true;
 }
 
@@ -2751,8 +2751,7 @@ find_replace_overlay_get_child_pos_cb(
     void
 gui_gtk_update_find_replace_overlap(void)
 {
-    SharedFindReplace *sfr = (SharedFindReplace *)
-	overlay_dialog_state.find_replace;
+    SharedFindReplace *sfr = overlay_dialog_state.find_replace;
     GtkStyleContext *context;
     bool overlap = false;
     int row;
