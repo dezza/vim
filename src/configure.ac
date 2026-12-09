@@ -3510,16 +3510,7 @@ if test "$enable_fontset" = "yes"; then
   AC_DEFINE(FEAT_XFONTSET)
 fi
 
-dnl Finish OSC 52 setup after GUI selection is known.
-if test "$enable_osc52" = yes; then
-  case "$enable_gui_canon:$GUITYPE" in
-    no:NONE|auto:NONE);; # OK
-    *)
-      AC_MSG_ERROR(
-      [--enable-osc52=$enable_osc52 not supported without --enable-gui=no]);;
-  esac
-fi
-
+dnl Finish OSC 52 setup.
 if test "$enable_osc52" != no; then
   AC_DEFINE(FEAT_CLIPBOARD_OSC52)
   if test "$features" = tiny; then
