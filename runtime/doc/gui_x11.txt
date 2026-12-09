@@ -369,6 +369,18 @@ need to set those up in some sort of gtkrc file.  You'll have to refer
 to the GTK documentation, however little there is, on how to do this.
 See https://www.manpagez.com/html/gtk2/gtk2-2.24.24/gtk2-Resource-Files.php
 for more information.
+
+							*gtk3-overlay*
+When built with GTK3 overlay dialogs, message and input dialogs are embedded
+in the main window rather than opened as separate windows.  This allows Vim
+to position dialogs on Wayland.
+
+Overlay dialogs cannot be dragged.  Message and input dialogs are centered in
+the editor area and take exclusive keyboard input.  The |:promptfind| and
+|:promptrepl| dialogs are positioned at the upper right of the editor area.
+While either is open, keyboard input to the editor is blocked.  Use <Esc> or
+the Close button to dismiss the dialog before returning to the editor.
+
 							*gtk3-slow*
 If the GTK3 GUI is slow, try: >
 

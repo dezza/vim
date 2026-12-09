@@ -1415,6 +1415,8 @@ gui_mch_browsedir(
 
 # ifdef HAVE_GTK3_OVERLAY_DIALOG
 
+struct _SharedFindReplace;
+
 /* GTK3 Overlay Dialog Types
  * - Modals (textentry/dialog) take exclusive key control with nested GMainLoop.
  * - Find/Replace dialog remains part of Vim's normal event loop.
@@ -1422,7 +1424,7 @@ gui_mch_browsedir(
 typedef struct // Tracks independently active overlay dialog types
 {
     GtkWidget *modal; // Synchronous, nested GMainLoop
-    gpointer find_replace; // Integrates with main GTK loop.
+    struct _SharedFindReplace *find_replace; // Integrates with main GTK loop.
 } OverlayDialogState;
 
 typedef struct
@@ -1451,21 +1453,11 @@ overlay_dialog_get_child_pos_cb(
 	gpointer      user_data)
 {
     OverlayDialog *dlg = (OverlayDialog *)user_data;
-    GtkAllocation area;
-    GtkRequisition natural;
 
     if (widget != dlg->root)
 	return false;
 
-    gtk_widget_get_allocation(gui.drawarea, &area);
-    gtk_widget_get_preferred_size(widget, NULL, &natural);
-
-    allocation->width = natural.width < area.width
-	? natural.width : area.width;
-    allocation->height = natural.height < area.height
-	? natural.height : area.height;
-    allocation->x = area.x + (area.width - allocation->width) / 2;
-    allocation->y = area.y + (area.height - allocation->height) / 2;
+    gtk_widget_get_allocation(gui.drawarea, allocation);
 
     return true;
 }
@@ -1767,6 +1759,10 @@ overlay_dialog_create(
     dlg->frame = gtk_frame_new(NULL);
     gtk_style_context_add_class(gtk_widget_get_style_context(dlg->frame),
 	    "vim-overlay");
+    // Keep the frame compact while the event box covers the editor.
+    gtk_widget_set_halign(dlg->frame, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(dlg->frame, GTK_ALIGN_CENTER);
+
     eventbox = gtk_event_box_new();
     gtk_event_box_set_visible_window(GTK_EVENT_BOX(eventbox), false);
     gtk_container_add(GTK_CONTAINER(eventbox), dlg->frame);
@@ -1886,14 +1882,18 @@ overlay_dialog_run(OverlayDialog *dlg)
     // Editor may still have a hidden cursor.
     gui_mch_mousehide(false);
     gtk_window_set_mnemonics_visible(GTK_WINDOW(gui.mainwin), true);
-    gtk_widget_show_all(dlg->root);
-    gtk_grab_add(dlg->root);
     gui.dialog_active = true;
     overlay_dialog_state.modal = dlg->frame;
 
     position_handler = g_signal_connect(gui.dialog_overlay,
 	    "get-child-position",
 	    G_CALLBACK(overlay_dialog_get_child_pos_cb), dlg);
+
+    gtk_overlay_add_overlay(GTK_OVERLAY(gui.dialog_overlay), dlg->root);
+    gtk_overlay_set_overlay_pass_through(
+	    GTK_OVERLAY(gui.dialog_overlay), dlg->root, false);
+    gtk_widget_show_all(dlg->root);
+    gtk_grab_add(dlg->root);
 
     if (dlg->textentry != NULL)
 	overlay_dialog_focus_textentry(dlg);
@@ -2252,10 +2252,6 @@ gui_mch_dialog(int	type,	    // type of dialog
 	overlay_dialog_create(type, title, message, textfield,
 		&overlay_dialog);
 
-	gtk_overlay_add_overlay(GTK_OVERLAY(gui.dialog_overlay), overlay_dialog.root);
-	gtk_overlay_set_overlay_pass_through(
-		GTK_OVERLAY(gui.dialog_overlay), overlay_dialog.root, false);
-
 	overlay_dialog_add_buttons(&overlay_dialog, buttons, def_but);
 	response = overlay_dialog_run(&overlay_dialog);
 
@@ -2607,8 +2603,7 @@ find_replace_overlay_focus_cb(
 	GtkWidget *focus UNUSED,
 	gpointer data UNUSED)
 {
-    SharedFindReplace *frdp = (SharedFindReplace *)
-	overlay_dialog_state.find_replace;
+    SharedFindReplace *frdp = overlay_dialog_state.find_replace;
 
     if (frdp == NULL)
 	return;
@@ -2623,33 +2618,35 @@ find_replace_overlay_key_press_cb(
 	gpointer	data)
 {
     SharedFindReplace *frdp = (SharedFindReplace *)data;
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(gui.mainwin));
     GtkWidget *order[9];
     int count = 0;
     int i;
+    int next;
+    int step;
+    bool is_tab = event->keyval == GDK_KEY_Tab
+	|| event->keyval == GDK_KEY_ISO_Left_Tab
+	|| event->keyval == GDK_KEY_KP_Tab;
+    bool forward = event->keyval != GDK_KEY_ISO_Left_Tab
+	&& !(event->state & GDK_SHIFT_MASK);
 
-    // A visible find/replace stays passive unless it owns keyboard input.
     if (overlay_dialog_state.modal != NULL
 	    || overlay_dialog_state.find_replace != frdp)
 	return false;
-    if (!find_replace_overlay_has_focus(frdp,
-		gtk_window_get_focus(GTK_WINDOW(gui.mainwin))))
-    {
-	overlay_dialog_flash_widget(frdp->dialog);
-	return true;
-    }
+
     if (event->keyval == GDK_KEY_Escape)
     {
 	gtk_widget_hide(frdp->dialog);
 	return true;
     }
 
-    if (event->keyval != GDK_KEY_Tab
-	    && event->keyval != GDK_KEY_ISO_Left_Tab
-	    && event->keyval != GDK_KEY_KP_Tab)
-	return false;
-
-    bool forward = event->keyval != GDK_KEY_ISO_Left_Tab
-	&& !(event->state & GDK_SHIFT_MASK);
+    if (!is_tab)
+    {
+	if (find_replace_overlay_has_focus(frdp, focus))
+	    return false;
+	overlay_dialog_flash_widget(frdp->dialog);
+	return true;
+    }
 
     order[count++] = frdp->what;
     if (frdp->with != NULL)
@@ -2665,22 +2662,30 @@ find_replace_overlay_key_press_cb(
 	order[count++] = frdp->all;
     order[count++] = frdp->close;
 
+    step = forward ? 1 : count - 1;
+    next = forward ? 0 : count - 1;
     for (i = 0; i < count; ++i)
     {
-	if (gtk_widget_has_focus(order[i]))
+	if (focus == order[i])
 	{
-	    int step = forward ? 1 : count - 1;
-	    int next = (i + step) % count;
-
-	    while (!gtk_widget_get_sensitive(order[next]))
-		next = (next + step) % count;
-
-	    gtk_widget_grab_focus(order[next]);
-	    return true;
+	    next = (i + step) % count;
+	    break;
 	}
     }
 
-    return false;
+    for (i = 0; i < count; ++i)
+    {
+	if (gtk_widget_is_sensitive(order[next])
+		&& gtk_widget_get_can_focus(order[next])
+		&& gtk_widget_get_mapped(order[next]))
+	{
+	    gtk_widget_grab_focus(order[next]);
+	    return true;
+	}
+	next = (next + step) % count;
+    }
+
+    return true;
 }
 
     static void
@@ -2716,8 +2721,7 @@ find_replace_overlay_drawarea_event_cb(
 	    || overlay_dialog_state.find_replace == NULL)
 	return false;
 
-    overlay_dialog_flash_widget(
-	    ((SharedFindReplace *)overlay_dialog_state.find_replace)->dialog);
+    overlay_dialog_flash_widget(overlay_dialog_state.find_replace->dialog);
     return true;
 }
 
@@ -2750,8 +2754,7 @@ find_replace_overlay_get_child_pos_cb(
     void
 gui_gtk_update_find_replace_overlap(void)
 {
-    SharedFindReplace *sfr = (SharedFindReplace *)
-	overlay_dialog_state.find_replace;
+    SharedFindReplace *sfr = overlay_dialog_state.find_replace;
     GtkStyleContext *context;
     bool overlap = false;
     int row;
@@ -3157,6 +3160,16 @@ find_replace_dialog_create(char_u *arg, int do_replace)
 			 GTK_FILL, GTK_EXPAND, 2, 2);
 #endif
 
+#ifdef HAVE_GTK3_OVERLAY_DIALOG
+# if GTK_CHECK_VERSION(3,20,0)
+    gtk_widget_set_focus_on_click(frdp->wword, false);
+    gtk_widget_set_focus_on_click(frdp->mcase, false);
+# else
+    gtk_button_set_focus_on_click(GTK_BUTTON(frdp->wword), false);
+    gtk_button_set_focus_on_click(GTK_BUTTON(frdp->mcase), false);
+# endif
+#endif
+
     tmp = gtk_frame_new(CONV(_("Direction")));
     if (do_replace)
 #if GTK_CHECK_VERSION(3,4,0)
@@ -3191,6 +3204,13 @@ find_replace_dialog_create(char_u *arg, int do_replace)
     gtk_container_set_border_width(GTK_CONTAINER(vbox), 2);
     gtk_box_pack_start(GTK_BOX(vbox), frdp->down, TRUE, TRUE, 0);
 #ifdef HAVE_GTK3_OVERLAY_DIALOG
+# if GTK_CHECK_VERSION(3,20,0)
+    gtk_widget_set_focus_on_click(frdp->up, false);
+    gtk_widget_set_focus_on_click(frdp->down, false);
+# else
+    gtk_button_set_focus_on_click(GTK_BUTTON(frdp->up), false);
+    gtk_button_set_focus_on_click(GTK_BUTTON(frdp->down), false);
+# endif
     g_signal_connect(frdp->up, "notify::has-focus",
 	    G_CALLBACK(find_replace_overlay_direction_focus_cb), tmp);
     g_signal_connect(frdp->down, "notify::has-focus",
