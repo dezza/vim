@@ -3167,6 +3167,16 @@ find_replace_dialog_create(char_u *arg, int do_replace)
 			 GTK_FILL, GTK_EXPAND, 2, 2);
 #endif
 
+#ifdef HAVE_GTK3_OVERLAY_DIALOG
+# if GTK_CHECK_VERSION(3,20,0)
+    gtk_widget_set_focus_on_click(frdp->wword, false);
+    gtk_widget_set_focus_on_click(frdp->mcase, false);
+# else
+    gtk_button_set_focus_on_click(GTK_BUTTON(frdp->wword), false);
+    gtk_button_set_focus_on_click(GTK_BUTTON(frdp->mcase), false);
+# endif
+#endif
+
     tmp = gtk_frame_new(CONV(_("Direction")));
     if (do_replace)
 #if GTK_CHECK_VERSION(3,4,0)
@@ -3201,6 +3211,13 @@ find_replace_dialog_create(char_u *arg, int do_replace)
     gtk_container_set_border_width(GTK_CONTAINER(vbox), 2);
     gtk_box_pack_start(GTK_BOX(vbox), frdp->down, TRUE, TRUE, 0);
 #ifdef HAVE_GTK3_OVERLAY_DIALOG
+# if GTK_CHECK_VERSION(3,20,0)
+    gtk_widget_set_focus_on_click(frdp->up, false);
+    gtk_widget_set_focus_on_click(frdp->down, false);
+# else
+    gtk_button_set_focus_on_click(GTK_BUTTON(frdp->up), false);
+    gtk_button_set_focus_on_click(GTK_BUTTON(frdp->down), false);
+# endif
     g_signal_connect(frdp->up, "notify::has-focus",
 	    G_CALLBACK(find_replace_overlay_direction_focus_cb), tmp);
     g_signal_connect(frdp->down, "notify::has-focus",
