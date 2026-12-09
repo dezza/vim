@@ -2625,33 +2625,35 @@ find_replace_overlay_key_press_cb(
 	gpointer	data)
 {
     SharedFindReplace *frdp = (SharedFindReplace *)data;
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(gui.mainwin));
     GtkWidget *order[9];
     int count = 0;
     int i;
+    int next;
+    int step;
+    bool is_tab = event->keyval == GDK_KEY_Tab
+	|| event->keyval == GDK_KEY_ISO_Left_Tab
+	|| event->keyval == GDK_KEY_KP_Tab;
+    bool forward = event->keyval != GDK_KEY_ISO_Left_Tab
+	&& !(event->state & GDK_SHIFT_MASK);
 
-    // A visible find/replace stays passive unless it owns keyboard input.
     if (overlay_dialog_state.modal != NULL
 	    || overlay_dialog_state.find_replace != frdp)
 	return false;
-    if (!find_replace_overlay_has_focus(frdp,
-		gtk_window_get_focus(GTK_WINDOW(gui.mainwin))))
-    {
-	overlay_dialog_flash_widget(frdp->dialog);
-	return true;
-    }
+
     if (event->keyval == GDK_KEY_Escape)
     {
 	gtk_widget_hide(frdp->dialog);
 	return true;
     }
 
-    if (event->keyval != GDK_KEY_Tab
-	    && event->keyval != GDK_KEY_ISO_Left_Tab
-	    && event->keyval != GDK_KEY_KP_Tab)
-	return false;
-
-    bool forward = event->keyval != GDK_KEY_ISO_Left_Tab
-	&& !(event->state & GDK_SHIFT_MASK);
+    if (!is_tab)
+    {
+	if (find_replace_overlay_has_focus(frdp, focus))
+	    return false;
+	overlay_dialog_flash_widget(frdp->dialog);
+	return true;
+    }
 
     order[count++] = frdp->what;
     if (frdp->with != NULL)
@@ -2667,22 +2669,30 @@ find_replace_overlay_key_press_cb(
 	order[count++] = frdp->all;
     order[count++] = frdp->close;
 
+    step = forward ? 1 : count - 1;
+    next = forward ? 0 : count - 1;
     for (i = 0; i < count; ++i)
     {
-	if (gtk_widget_has_focus(order[i]))
+	if (focus == order[i])
 	{
-	    int step = forward ? 1 : count - 1;
-	    int next = (i + step) % count;
-
-	    while (!gtk_widget_get_sensitive(order[next]))
-		next = (next + step) % count;
-
-	    gtk_widget_grab_focus(order[next]);
-	    return true;
+	    next = (i + step) % count;
+	    break;
 	}
     }
 
-    return false;
+    for (i = 0; i < count; ++i)
+    {
+	if (gtk_widget_is_sensitive(order[next])
+		&& gtk_widget_get_can_focus(order[next])
+		&& gtk_widget_get_mapped(order[next]))
+	{
+	    gtk_widget_grab_focus(order[next]);
+	    return true;
+	}
+	next = (next + step) % count;
+    }
+
+    return true;
 }
 
     static void
