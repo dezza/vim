@@ -72,6 +72,14 @@ SRC_ALL =	\
 		src/evalfunc.c \
 		src/evalvars.c \
 		src/evalwindow.c \
+		src/event_core.c \
+		src/event_core.h \
+		src/event_core_test.c \
+		src/event_input.c \
+		src/event_input.h \
+		src/event_unix.c \
+		src/event_unix.h \
+		src/event_driver.h \
 		src/ex_cmdidxs.h \
 		src/ex_cmds.c \
 		src/ex_cmds.h \

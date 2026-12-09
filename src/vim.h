@@ -2915,6 +2915,8 @@ in_vim9script(void)
 #define KEYLEN_PART_KEY (-1)	// keylen value for incomplete key-code
 #define KEYLEN_PART_MAP (-2)	// keylen value for incomplete mapping
 #define KEYLEN_REMOVED  9999	// keylen value for removed sequence
+#define KEYLEN_CACHE_RETRY (-3)	// cached publication changed reader state
+#define KEYLEN_CACHE_FAIL (-4)	// abort read; decoded input remains cached
 
 // Return values from win32_fileinfo().
 #define FILEINFO_OK	     0

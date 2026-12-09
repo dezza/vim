@@ -29,7 +29,7 @@ static yankreg_T	*y_current;	    // ptr to current yankreg
 static int		y_append;	    // TRUE when appending
 static yankreg_T	*y_previous = NULL; // ptr to last written yankreg
 
-static int	stuff_yank(int, char_u *);
+static int	stuff_yank(int, char_u *, mouse_string_T *);
 static void	put_reedit_in_typebuf(int silent);
 static int	put_in_typebuf(char_u *s, int esc, int colon, int silent);
 static int	yank_copy_line(struct block_def *bd, long y_idx, int exclude_trailing_space);
@@ -428,6 +428,7 @@ get_register_ex(
     *reg = *y_current;
     if (copy)
     {
+	mouse_string_ref(reg->y_mouse);
 	// If we run out of memory some or all of the lines are empty.
 	if (reg->y_size == 0 || y_current->y_array == NULL)
 	    reg->y_array = NULL;
@@ -445,6 +446,7 @@ get_register_ex(
 		    while (--i >= 0)
 			vim_free(reg->y_array[i].string);
 		    vim_free(reg->y_array);
+		    mouse_string_unref(reg->y_mouse);
 		    vim_free(reg);
 		    return (void *)NULL;
 		}
@@ -454,7 +456,10 @@ get_register_ex(
 	}
     }
     else
+    {
 	y_current->y_array = NULL;
+	y_current->y_mouse = NULL;
+    }
     return (void *)reg;
 }
 
@@ -540,8 +545,12 @@ do_record(int c)
 	reg_recording = 0;
 	msg("");
 	p = get_recorded();
+	mouse_string_T *mouse = get_recorded_mouse();
 	if (p == NULL)
+	{
+	    mouse_string_unref(mouse);
 	    retval = FAIL;
+	}
 	else
 	{
 	    // Remove escaping for CSI and K_SPECIAL in multi-byte chars.
@@ -552,7 +561,7 @@ do_record(int c)
 	    old_y_previous = y_previous;
 	    old_y_current = y_current;
 
-	    retval = stuff_yank(regname, p);
+	    retval = stuff_yank(regname, p, mouse);
 
 	    y_previous = old_y_previous;
 	    y_current = old_y_current;
@@ -568,7 +577,7 @@ do_record(int c)
  * return FAIL for failure, OK otherwise
  */
     static int
-stuff_yank(int regname, char_u *p)
+stuff_yank(int regname, char_u *p, mouse_string_T *mouse)
 {
     size_t  plen;
 
@@ -576,11 +585,13 @@ stuff_yank(int regname, char_u *p)
     if (regname != 0 && !valid_yank_reg(regname, TRUE))
     {
 	vim_free(p);
+	mouse_string_unref(mouse);
 	return FAIL;
     }
     if (regname == '_')		    // black hole: don't do anything
     {
 	vim_free(p);
+	mouse_string_unref(mouse);
 	return OK;
     }
 
@@ -591,6 +602,43 @@ stuff_yank(int regname, char_u *p)
 	string_T    *pp;
 	char_u	    *tmp;
 	size_t	    tmplen;
+	mouse_string_T *joined = NULL;
+	mouse_string_T *prefix = y_current->y_mouse;
+	mouse_string_T *suffix = mouse;
+	char_u *escaped;
+
+	if (prefix != NULL || suffix != NULL)
+	{
+	    mouse_string_ref(prefix);
+	    mouse_string_ref(suffix);
+	    if (prefix == NULL)
+	    {
+		escaped = vim_strsave_escape_csi(y_current->y_array[y_current->y_size - 1].string);
+		if (escaped != NULL)
+		{
+		    prefix = mouse_string_alloc(escaped, (int)STRLEN(escaped));
+		    vim_free(escaped);
+		}
+	    }
+	    if (suffix == NULL)
+	    {
+		escaped = vim_strsave_escape_csi(p);
+		if (escaped != NULL)
+		{
+		    suffix = mouse_string_alloc(escaped, (int)STRLEN(escaped));
+		    vim_free(escaped);
+		}
+	    }
+	    joined = mouse_string_join(prefix, suffix);
+	    mouse_string_unref(prefix);
+	    mouse_string_unref(suffix);
+	    if (joined == NULL)
+	    {
+		vim_free(p);
+		mouse_string_unref(mouse);
+		return FAIL;
+	    }
+	}
 
 	pp = &(y_current->y_array[y_current->y_size - 1]);
 	tmplen = pp->length + plen;
@@ -598,6 +646,8 @@ stuff_yank(int regname, char_u *p)
 	if (tmp == NULL)
 	{
 	    vim_free(p);
+	    mouse_string_unref(joined);
+	    mouse_string_unref(mouse);
 	    return FAIL;
 	}
 	STRCPY(tmp, pp->string);
@@ -606,6 +656,9 @@ stuff_yank(int regname, char_u *p)
 	vim_free(pp->string);
 	pp->string = tmp;
 	pp->length = tmplen;
+	mouse_string_unref(y_current->y_mouse);
+	y_current->y_mouse = joined;
+	mouse_string_unref(mouse);
     }
     else
     {
@@ -613,12 +666,14 @@ stuff_yank(int regname, char_u *p)
 	if ((y_current->y_array = ALLOC_ONE(string_T)) == NULL)
 	{
 	    vim_free(p);
+	    mouse_string_unref(mouse);
 	    return FAIL;
 	}
 	y_current->y_array[0].string = p;
 	y_current->y_array[0].length = plen;
 	y_current->y_size = 1;
 	y_current->y_type = MCHAR;  // used to be MLINE, why?
+	y_current->y_mouse = mouse;
 #ifdef FEAT_VIMINFO
 	y_current->y_time_set = vim_time();
 #endif
@@ -631,13 +686,13 @@ stuff_yank(int regname, char_u *p)
  */
 static int execreg_lastc = NUL;
 
-#if defined(FEAT_VIMINFO)
     int
 get_execreg_lastc(void)
 {
     return execreg_lastc;
 }
 
+#if defined(FEAT_VIMINFO)
     void
 set_execreg_lastc(int lastc)
 {
@@ -821,7 +876,6 @@ do_execreg(
 	get_yank_register(regname, FALSE);
 	if (y_current->y_array == NULL)
 	    return FAIL;
-
 	// Disallow remapping for ":@r".
 	remap = colon ? REMAP_NONE : REMAP_YES;
 
@@ -832,13 +886,27 @@ do_execreg(
 	    char_u *escaped;
 	    char_u *str;
 	    int	    free_str = FALSE;
+	    mouse_string_T *mouse = !colon && i == y_current->y_size - 1
+						   ? y_current->y_mouse : NULL;
+	    mouse_string_ref(mouse);
 
 	    // insert NL between lines and after last line if type is MLINE
 	    if (y_current->y_type == MLINE || i < y_current->y_size - 1
 								     || addcr)
 	    {
 		if (ins_typebuf((char_u *)"\n", remap, 0, TRUE, silent) == FAIL)
+		{
+		    mouse_string_unref(mouse);
 		    return FAIL;
+		}
+	    }
+	    if (mouse != NULL)
+	    {
+		retval = ins_typebuf_mouse(mouse, remap, 0, TRUE, silent);
+		mouse_string_unref(mouse);
+		if (retval == FAIL)
+		    return FAIL;
+		continue;
 	    }
 
 	    // Handle line-continuation for :@<register>
@@ -1176,6 +1244,7 @@ shift_delete_registers(void)
     if (!y_append)
 	y_previous = y_current;
     y_regs[1].y_array = NULL;		// set register one to empty
+    y_regs[1].y_mouse = NULL;
 }
 
 #if defined(FEAT_EVAL)
@@ -1377,7 +1446,10 @@ init_yank(void)
     int		i;
 
     for (i = 0; i < NUM_REGISTERS; ++i)
+    {
 	y_regs[i].y_array = NULL;
+	y_regs[i].y_mouse = NULL;
+    }
 }
 
 #if defined(EXITFREE)
@@ -1389,7 +1461,7 @@ clear_registers(void)
     for (i = 0; i < NUM_REGISTERS; ++i)
     {
 	y_current = &y_regs[i];
-	if (y_current->y_array != NULL)
+	if (y_current->y_array != NULL || y_current->y_mouse != NULL)
 	    free_yank_all();
     }
 }
@@ -1402,6 +1474,8 @@ clear_registers(void)
     static void
 free_yank(long n)
 {
+    mouse_string_unref(y_current->y_mouse);
+    y_current->y_mouse = NULL;
     if (y_current->y_array == NULL)
 	return;
 
@@ -1463,7 +1537,10 @@ op_yank(oparg_T *oap, int deleting, int mess)
     curr = y_current;
 				    // append to existing contents
     if (y_append && y_current->y_array != NULL)
+    {
+	newreg.y_mouse = NULL;
 	y_current = &newreg;
+    }
     else
 	free_yank_all();	    // free previously yanked lines
 
@@ -1556,6 +1633,8 @@ op_yank(oparg_T *oap, int deleting, int mess)
 	new_ptr = ALLOC_MULT(string_T, curr->y_size + y_current->y_size);
 	if (new_ptr == NULL)
 	    goto fail;
+	mouse_string_unref(curr->y_mouse);
+	curr->y_mouse = NULL;
 	for (j = 0; j < curr->y_size; ++j)
 	    new_ptr[j] = curr->y_array[j];
 	vim_free(curr->y_array);
@@ -1781,10 +1860,15 @@ copy_yank_reg(yankreg_T *reg)
     y_current = reg;
     free_yank_all();
     *y_current = *curr;
+    mouse_string_ref(y_current->y_mouse);
     y_current->y_array = lalloc_clear(
 				    sizeof(string_T) * y_current->y_size, TRUE);
     if (y_current->y_array == NULL)
+    {
+	mouse_string_unref(y_current->y_mouse);
+	y_current->y_mouse = NULL;
 	y_current->y_size = 0;
+    }
     else
 	for (j = 0; j < y_current->y_size; ++j)
 	{
@@ -3455,6 +3539,8 @@ str_to_reg(
     // Without any lines make the register empty.
     if (y_ptr->y_size + newlines == 0)
     {
+	mouse_string_unref(y_ptr->y_mouse);
+	y_ptr->y_mouse = NULL;
 	VIM_CLEAR(y_ptr->y_array);
 	return;
     }
@@ -3464,6 +3550,8 @@ str_to_reg(
     pp = lalloc_clear((y_ptr->y_size + newlines) * sizeof(string_T), TRUE);
     if (pp == NULL)	// out of memory
 	return;
+    mouse_string_unref(y_ptr->y_mouse);
+    y_ptr->y_mouse = NULL;
     for (lnum = 0; lnum < y_ptr->y_size; ++lnum)
 	pp[lnum] = y_ptr->y_array[lnum];
     vim_free(y_ptr->y_array);

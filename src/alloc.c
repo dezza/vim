@@ -151,20 +151,18 @@ alloc(size_t size)
     return lalloc(size, TRUE);
 }
 
-#if defined(FEAT_QUICKFIX)
 /*
  * alloc() with an ID for alloc_fail().
  */
     void *
 alloc_id(size_t size, alloc_id_T id UNUSED)
 {
-# ifdef FEAT_EVAL
+#ifdef FEAT_EVAL
     if (alloc_fail_id == id && alloc_does_fail(size))
 	return NULL;
-# endif
+#endif
     return lalloc(size, TRUE);
 }
-#endif
 
 /*
  * Allocate memory and set all bytes to zero.
@@ -478,6 +476,13 @@ free_all_mem(void)
 
     // Close all script inputs.
     close_all_scripts();
+# ifdef FEAT_EVAL
+    free_inputsave();
+    typebuf_owner_unref(typebuf_owner_for_testing);
+    typebuf_owner_for_testing = NULL;
+    mouse_carrier_unref(mouse_carrier_for_testing);
+    mouse_carrier_for_testing = NULL;
+# endif
 
     if (curwin != NULL)
 	// Destroy all windows.  Must come before freeing buffers.
@@ -587,6 +592,7 @@ free_all_mem(void)
     free_resub_eval_result();
 # endif
     free_vbuf();
+    free_typeahead();
 }
 #endif
 

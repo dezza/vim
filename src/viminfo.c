@@ -1751,6 +1751,8 @@ read_viminfo_register(vir_T *virp, int force)
 	for (i = 0; i < y_current_p->y_size; i++)
 	    vim_free(y_current_p->y_array[i].string);
 	vim_free(y_current_p->y_array);
+	mouse_string_unref(y_current_p->y_mouse);
+	y_current_p->y_mouse = NULL;
 
 	y_current_p->y_type = new_type;
 	y_current_p->y_width = new_width;
@@ -1848,6 +1850,8 @@ handle_viminfo_register(garray_T *values, int force)
 	for (i = 0; i < y_ptr->y_size; i++)
 	    vim_free(y_ptr->y_array[i].string);
     vim_free(y_ptr->y_array);
+    mouse_string_unref(y_ptr->y_mouse);
+    y_ptr->y_mouse = NULL;
 
     if (y_read_regs == NULL)
     {

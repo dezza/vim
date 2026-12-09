@@ -733,6 +733,8 @@ OBJ = \
 	$(OUTDIR)\evalfunc.obj \
 	$(OUTDIR)\evalvars.obj \
 	$(OUTDIR)\evalwindow.obj \
+	$(OUTDIR)\event_core.obj \
+	$(OUTDIR)\event_input.obj \
 	$(OUTDIR)\ex_cmds.obj \
 	$(OUTDIR)\ex_cmds2.obj \
 	$(OUTDIR)\ex_docmd.obj \
@@ -1613,6 +1615,10 @@ $(OUTDIR)/evalvars.obj: $(OUTDIR) evalvars.c $(INCL) version.h
 
 $(OUTDIR)/evalwindow.obj: $(OUTDIR) evalwindow.c $(INCL)
 
+$(OUTDIR)/event_core.obj: $(OUTDIR) event_core.c $(INCL) event_core.h
+
+$(OUTDIR)/event_input.obj: $(OUTDIR) event_input.c $(INCL) event_input.h
+
 $(OUTDIR)/ex_cmds.obj: $(OUTDIR) ex_cmds.c $(INCL) version.h
 
 $(OUTDIR)/ex_cmds2.obj: $(OUTDIR) ex_cmds2.c $(INCL) version.h
@@ -1836,7 +1842,7 @@ $(OUTDIR)/tuple.obj: $(OUTDIR) tuple.c $(INCL)
 
 $(OUTDIR)/typval.obj: $(OUTDIR) typval.c $(INCL)
 
-$(OUTDIR)/ui.obj: $(OUTDIR) ui.c $(INCL)
+$(OUTDIR)/ui.obj: $(OUTDIR) ui.c $(INCL) event_core.h
 
 $(OUTDIR)/undo.obj: $(OUTDIR) undo.c $(INCL)
 

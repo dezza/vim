@@ -12,8 +12,13 @@
  */
 
 #include "vim.h"
+#include "event_input.h"
 
 #if defined(FEAT_EVAL)
+static int mouse_decode_result_for_testing;
+static int input_conversion_for_testing;
+static int input_native_for_testing;
+static int mouse_term8_for_testing;
 
 /*
  * Prepare "gap" for an assert error and add the sourcing position.
@@ -979,8 +984,25 @@ f_test_feedinput(typval_T *argvars, typval_T *rettv UNUSED)
 
     if (val != NULL)
     {
+	if (input_native_for_testing)
+	{
+	    int offset = typebuf.tb_len;
+	    int len = (int)STRLEN(val);
+	    if (ins_typebuf(val, input_native_for_testing == 2 ? REMAP_NONE
+					 : REMAP_YES, offset, FALSE, FALSE) == OK)
+	    {
+		input_origins_unref(typebuf_owner->tbo_origins + typebuf.tb_off + offset,
+									len, false);
+		input_origin_new(typebuf_owner->tbo_origins + typebuf.tb_off + offset, val, len);
+	    }
+	    return;
+	}
 	trash_input_buf();
-	add_to_input_buf_csi(val, (int)STRLEN(val));
+	if (input_conversion_for_testing)
+	    test_feedinput_conversion(val, (int)STRLEN(val),
+						 input_conversion_for_testing);
+	else
+	    add_to_input_buf_csi(val, (int)STRLEN(val));
     }
 #endif
 }
@@ -1000,6 +1022,170 @@ f_test_getvalue(typval_T *argvars, typval_T *rettv)
 
     if (STRCMP(name, (char_u *)"need_fileinfo") == 0)
 	rettv->vval.v_number = need_fileinfo;
+    else if (STRCMP(name, (char_u *)"typebuf_owner") == 0)
+	rettv->vval.v_number = typebuf_owner->tbo_test_id;
+    else if (STRCMP(name, (char_u *)"typebuf_owner_refs") == 0)
+	rettv->vval.v_number = (varnumber_T)typebuf_owner->tbo_refcount;
+    else if (STRCMP(name, (char_u *)"typebuf_owners") == 0)
+	rettv->vval.v_number = typebuf_owner_count;
+    else if (STRCMP(name, (char_u *)"typebuf_held_closed") == 0)
+	rettv->vval.v_number = typebuf_owner_for_testing == NULL ? -1
+				  : typebuf_owner_for_testing->tbo_closed;
+    else if (STRCMP(name, (char_u *)"typebuf_held_buflen") == 0)
+	rettv->vval.v_number = typebuf_owner_for_testing == NULL ? -1
+			 : typebuf_owner_for_testing->tbo_typebuf.tb_buflen;
+    else if (STRCMP(name, (char_u *)"input_origins") == 0)
+    {
+	int i;
+	if (rettv_list_alloc(rettv) == FAIL)
+	    return;
+	for (i = 0; i < typebuf.tb_len; ++i)
+	{
+	    input_origin_T origin = typebuf_owner->tbo_origins[typebuf.tb_off + i];
+	    list_T *item = list_alloc();
+	    if (item == NULL)
+		break;
+	    if (list_append_list(rettv->vval.v_list, item) == FAIL)
+	    {
+		vim_free(item);
+		break;
+	    }
+	    list_append_number(item, (varnumber_T)origin.first);
+	    list_append_number(item, (varnumber_T)origin.last);
+	    list_append_number(item, (varnumber_T)origin.identity);
+	}
+    }
+    else if (STRCMP(name, (char_u *)"input_bytes") == 0)
+    {
+	rettv->v_type = VAR_STRING;
+	rettv->vval.v_string = vim_strnsave(typebuf.tb_buf + typebuf.tb_off,
+							      typebuf.tb_len);
+    }
+    else if (STRCMP(name, (char_u *)"mouse_decode_result") == 0)
+	rettv->vval.v_number = mouse_decode_result_for_testing;
+    else if (STRCMP(name, (char_u *)"mouse_carriers") == 0)
+	rettv->vval.v_number = mouse_carrier_count;
+    else if (STRCMP(name, (char_u *)"mouse_episodes") == 0)
+	rettv->vval.v_number = mouse_episode_count;
+    else if (STRCMP(name, (char_u *)"mouse_events") == 0)
+	rettv->vval.v_number = mouse_event_count;
+    else if (STRCMP(name, (char_u *)"mouse_links") == 0)
+	rettv->vval.v_number = mouse_link_count;
+    else if (STRCMP(name, (char_u *)"mouse_input_episode") == 0)
+    {
+	mouse_episode_T *episode = mouse_event_episode(mouse_input_event);
+	rettv->vval.v_number = episode == NULL ? 0 : (varnumber_T)episode->id;
+    }
+    else if (STRCMP(name, (char_u *)"mouse_input_episode_state") == 0)
+    {
+	mouse_episode_T *episode = mouse_event_episode(mouse_input_event);
+	rettv->vval.v_number = episode == NULL ? -1 : (varnumber_T)episode->state;
+    }
+    else if (STRCMP(name, (char_u *)"mouse_input_provenance") == 0)
+    {
+	mouse_link_T *link = mouse_input_event == NULL ? mouse_input_link
+						      : mouse_input_event->origin;
+	rettv->vval.v_number = mouse_event_episode(mouse_input_event) != NULL
+		? MPR_EPISODE : link == NULL || !link->settled ? MPR_UNKNOWN : link->kind;
+    }
+    else if (STRCMP(name, (char_u *)"mouse_accepted_episode") == 0)
+    {
+	mouse_episode_T *episode = mouse_accepted_episode();
+	rettv->vval.v_number = episode == NULL ? 0 : (varnumber_T)episode->id;
+    }
+    else if (STRCMP(name, (char_u *)"mouse_decodes") == 0)
+	rettv->vval.v_number = mouse_decode_count;
+    else if (STRCMP(name, (char_u *)"mouse_publications") == 0)
+	rettv->vval.v_number = mouse_publish_count;
+    else if (STRCMP(name, (char_u *)"input_spent") == 0)
+    {
+	if (rettv_list_alloc(rettv) == FAIL)
+	    return;
+	for (int i = 0; i < typebuf.tb_len; ++i)
+	    list_append_number(rettv->vval.v_list,
+			    typebuf_owner->tbo_origins[typebuf.tb_off + i].spent);
+    }
+    else if (STRCMP(name, (char_u *)"input_flags") == 0)
+    {
+	if (rettv_list_alloc(rettv) == FAIL)
+	    return;
+	for (int i = 0; i < typebuf.tb_len; ++i)
+	    list_append_number(rettv->vval.v_list, typebuf.tb_noremap[typebuf.tb_off + i]);
+    }
+    else if (STRCMP(name, (char_u *)"input_maplen") == 0)
+	rettv->vval.v_number = typebuf.tb_maplen;
+    else if (STRCMP(name, (char_u *)"input_change") == 0)
+	rettv->vval.v_number = typebuf.tb_change_cnt;
+    else if (STRCMP(name, (char_u *)"mouse_carrier") == 0)
+    {
+	mouse_carrier_T *carrier = mouse_carrier_for_testing;
+	dict_T *dict;
+	list_T *packets;
+	int i;
+	mouse_carrier_ref(carrier);
+	if (rettv_dict_alloc(rettv) == FAIL)
+	{
+	    mouse_carrier_unref(carrier);
+	    return;
+	}
+	dict = rettv->vval.v_dict;
+	if (carrier != NULL)
+	{
+	    dict_add_number(dict, "offset", carrier->offset);
+	    dict_add_number(dict, "len", carrier->len);
+	    dict_add_number(dict, "consumed", carrier->consumed);
+	    dict_add_number(dict, "coverage", carrier->coverage);
+	    dict_add_number(dict, "survivor", carrier->survivor);
+	    dict_add_number(dict, "incomplete", carrier->incomplete);
+	    dict_add_number(dict, "complete", carrier->complete);
+	    dict_add_number(dict, "malformed", carrier->malformed);
+	    dict_add_number(dict, "damaged", carrier->damaged);
+	    dict_add_number(dict, "dropped", carrier->dropped);
+	    dict_add_number(dict, "owner", carrier->owner == NULL ? -1
+					 : (varnumber_T)carrier->owner->tbo_test_id);
+	    dict_add_number(dict, "result_capacity", sizeof(carrier->result));
+	    dict_add_number(dict, "state", carrier->state);
+	    mouse_episode_T *episode = mouse_event_episode(carrier->mouse_event);
+	    dict_add_number(dict, "episode", episode == NULL ? 0 : (varnumber_T)episode->id);
+	    dict_add_number(dict, "episode_state", episode == NULL ? -1 : episode->state);
+	    dict_add_number(dict, "disposition", carrier->disposition);
+	    dict_add_number(dict, "result_valid", carrier->result_valid);
+	    dict_add_number(dict, "result_len", carrier->result_len);
+	    dict_add_string_len(dict, "result", carrier->result, carrier->result_len);
+	    dict_add_number(dict, "key", carrier->key);
+	    dict_add_number(dict, "modifiers", carrier->modifiers);
+	    dict_add_number(dict, "row", carrier->row);
+	    dict_add_number(dict, "col", carrier->col);
+	    dict_add_number(dict, "clicks", carrier->clicks);
+	    dict_add_number(dict, "is_click", carrier->is_click);
+	    dict_add_number(dict, "is_drag", carrier->is_drag);
+	    dict_add_number(dict, "is_release", carrier->is_release);
+	    dict_add_number(dict, "refs", (varnumber_T)carrier->refs - 1);
+	    dict_add_number(dict, "button", carrier->button);
+	    packets = list_alloc();
+	    if (packets != NULL && dict_add_list(dict, "packets", packets) == OK)
+		for (i = 0; i < carrier->packet_count; ++i)
+		{
+		    mouse_packet_T packet = carrier->packets[i];
+		    list_T *item = list_alloc();
+		    if (item == NULL)
+			break;
+		    if (list_append_list(packets, item) == FAIL)
+		    {
+			vim_free(item);
+			break;
+		    }
+		    list_append_number(item, packet.start);
+		    list_append_number(item, packet.len);
+		    list_append_number(item, (varnumber_T)packet.origin.first);
+		    list_append_number(item, (varnumber_T)packet.origin.last);
+		    list_append_number(item, (varnumber_T)packet.origin.identity);
+		}
+	    else if (packets != NULL)
+		vim_free(packets);
+	}
+	mouse_carrier_unref(carrier);
+    }
     else
 	semsg(_(e_invalid_argument_str), name);
 }
@@ -1029,6 +1215,7 @@ f_test_override(typval_T *argvars, typval_T *rettv UNUSED)
     char_u *name = (char_u *)"";
     int     val;
     static int save_starting = -1;
+    static int save_typebuf_was_filled = -1;
 
     if (check_for_string_arg(argvars, 0) == FAIL
 		|| check_for_number_arg(argvars, 1) == FAIL)
@@ -1081,6 +1268,110 @@ f_test_override(typval_T *argvars, typval_T *rettv UNUSED)
 	override_autoload = val;
     else if (STRCMP(name, (char_u *)"defcompile") == 0)
 	override_defcompile = val;
+    else if (STRCMP(name, (char_u *)"typebuf_prepare_flush") == 0)
+	typebuf_prepare_flush_for_testing = val;
+    else if (STRCMP(name, (char_u *)"mouse_prepare_flush") == 0)
+	mouse_prepare_flush_for_testing = val;
+    else if (STRCMP(name, (char_u *)"mouse_prepare_term") == 0)
+	mouse_prepare_term_for_testing = val;
+    else if (STRCMP(name, (char_u *)"mouse_publish_force") == 0)
+	mouse_publish_force_for_testing = val;
+    else if (STRCMP(name, (char_u *)"mouse_publish_flush") == 0)
+	mouse_publish_flush_for_testing = val;
+    else if (STRCMP(name, (char_u *)"mouse_publish_callback") == 0)
+	mouse_publish_callback_for_testing = val;
+    else if (STRCMP(name, (char_u *)"mouse_cache_only") == 0)
+	mouse_cache_only_for_testing = val;
+    else if (STRCMP(name, (char_u *)"mouse_publish") == 0)
+	mouse_decode_result_for_testing = mouse_carrier_publish(mouse_carrier_for_testing);
+    else if (STRCMP(name, (char_u *)"input_native") == 0)
+	input_native_for_testing = val;
+    else if (STRCMP(name, (char_u *)"input_untracked") == 0)
+    {
+	char_u byte[2] = {(char_u)val, NUL};
+	(void)ins_typebuf_provenance(byte, REMAP_NONE, 0, FALSE, FALSE, NULL, NULL);
+    }
+    else if (STRCMP(name, (char_u *)"mouse_term8") == 0)
+    {
+	mouse_term8_for_testing = val;
+	if (val)
+	    set_mouse_termcode(KS_MOUSE, (char_u *)"\233M");
+#ifdef UNIX
+	else
+	    check_mouse_termcode();
+#endif
+    }
+    else if (STRCMP(name, (char_u *)"mouse_carrier_hold") == 0)
+    {
+	mouse_carrier_hold_for_testing = val;
+	if (!val)
+	{
+	    mouse_carrier_unref(mouse_carrier_for_testing);
+	    mouse_carrier_for_testing = NULL;
+	}
+    }
+    else if (STRCMP(name, (char_u *)"input_read") == 0)
+	vim_exp_outer_wait(vim_deadline_from_timeout(
+					vim_loop_monotonic_clock(), 0));
+    else if (STRCMP(name, (char_u *)"input_conversion") == 0)
+    {
+	input_conversion_for_testing = val;
+#ifdef USE_INPUT_BUF
+	if (!val)
+	    test_feedinput_conversion(NULL, 0, 0);
+#endif
+    }
+    else if (STRCMP(name, (char_u *)"mouse_prepare") == 0)
+	mouse_decode_result_for_testing = mouse_carrier_prepare(val, NULL) != NULL;
+    else if (STRCMP(name, (char_u *)"mouse_decode") == 0)
+	mouse_decode_result_for_testing = check_termcode(val, NULL, 0, NULL);
+    else if (STRCMP(name, (char_u *)"mouse_reset") == 0)
+	reset_held_button();
+    else if (STRCMP(name, (char_u *)"mouse_unget") == 0)
+	vungetc(mouse_input_event == NULL ? K_IGNORE : mouse_input_event->key);
+    else if (STRCMP(name, (char_u *)"mouse_stuff") == 0)
+	stuffcharReadbuff(mouse_input_event == NULL ? K_IGNORE : mouse_input_event->key);
+    else if (STRCMP(name, (char_u *)"mouse_stuff_drag") == 0)
+	stuffcharReadbuff(K_RIGHTDRAG);
+    else if (STRCMP(name, (char_u *)"mouse_dispatch") == 0)
+	(void)do_mouse(NULL, mouse_input_event == NULL ? K_RIGHTDRAG
+						: mouse_input_event->key, BACKWARD, 1, 0);
+    else if (STRCMP(name, (char_u *)"mouse_capture") == 0)
+	mouse_capture_reset(val);
+    else if (STRCMP(name, (char_u *)"input_delete") == 0)
+	del_typebuf(val, 0);
+    else if (STRCMP(name, (char_u *)"input_delete_at") == 0)
+	del_typebuf(1, val);
+    else if (STRCMP(name, (char_u *)"typebuf_filled") == 0)
+	if (val)
+	{
+	    if (save_typebuf_was_filled < 0)
+		save_typebuf_was_filled = typebuf_was_filled;
+	    typebuf_was_filled = TRUE;
+	}
+	else if (save_typebuf_was_filled >= 0)
+	{
+	    typebuf_was_filled = save_typebuf_was_filled;
+	    save_typebuf_was_filled = -1;
+	}
+	else
+	    typebuf_was_filled = FALSE;
+    else if (STRCMP(name, (char_u *)"input_undo") == 0)
+    {
+#if defined(UNIX) || defined(VMS) || defined(MSWIN)
+	ui_inchar_undo(typebuf.tb_buf + typebuf.tb_off, val);
+#endif
+    }
+    else if (STRCMP(name, (char_u *)"typebuf_owner_ref") == 0)
+    {
+	typebuf_owner_unref(typebuf_owner_for_testing);
+	typebuf_owner_for_testing = NULL;
+	if (val)
+	{
+	    typebuf_owner_for_testing = typebuf_owner;
+	    typebuf_owner_ref(typebuf_owner_for_testing);
+	}
+    }
     else if (STRCMP(name, (char_u *)"ALL") == 0)
     {
 	disable_char_avail_for_testing = FALSE;
@@ -1092,6 +1383,33 @@ f_test_override(typval_T *argvars, typval_T *rettv UNUSED)
 	ui_delay_for_testing = 0;
 	reset_term_props_on_termresponse = FALSE;
 	override_sysinfo_uptime = -1;
+	typebuf_prepare_flush_for_testing = FALSE;
+	mouse_prepare_flush_for_testing = FALSE;
+	mouse_prepare_term_for_testing = FALSE;
+	mouse_publish_force_for_testing = FALSE;
+	mouse_publish_flush_for_testing = FALSE;
+	mouse_publish_callback_for_testing = FALSE;
+	mouse_cache_only_for_testing = FALSE;
+	input_native_for_testing = FALSE;
+	if (save_typebuf_was_filled >= 0)
+	{
+	    typebuf_was_filled = save_typebuf_was_filled;
+	    save_typebuf_was_filled = -1;
+	}
+#ifdef UNIX
+	if (mouse_term8_for_testing)
+	    check_mouse_termcode();
+#endif
+	mouse_term8_for_testing = FALSE;
+	mouse_carrier_hold_for_testing = FALSE;
+	mouse_carrier_unref(mouse_carrier_for_testing);
+	mouse_carrier_for_testing = NULL;
+	input_conversion_for_testing = 0;
+#ifdef USE_INPUT_BUF
+	test_feedinput_conversion(NULL, 0, 0);
+#endif
+	typebuf_owner_unref(typebuf_owner_for_testing);
+	typebuf_owner_for_testing = NULL;
 	// ml_get_alloc_lines is not reset by "ALL"
 	if (save_starting >= 0)
 	{

@@ -5737,6 +5737,47 @@ channel_stdio_loop(void)
 }
 
 /*
+ * Service channels that are currently ready, without blocking.  Zero-time
+ * re-observation for the safe dispatch point (parse_queued_messages()):
+ * the Unix wait backend only reports channel readiness, and this runs the
+ * existing setup/check machinery in list order where callbacks may run.
+ * Retains no state, schedules nothing, never blocks.
+ */
+    void
+channel_service_ready(void)
+{
+#if defined(FEAT_JOB_CHANNEL)
+# if defined(UNIX) && !defined(HAVE_SELECT)
+    struct pollfd fds[7 + 3 * MAX_OPEN_CHANNELS + 2 * MAX_CLIENT_CHANNELS];
+    int nfd = 0;
+    int towait = 0;
+    int ret;
+
+    nfd = channel_poll_setup(nfd, fds, &towait);
+    ret = poll(fds, nfd, 0);
+    if (ret >= 0)
+	channel_poll_check(ret, fds);
+# elif !defined(MSWIN) && defined(HAVE_SELECT)
+    fd_set rfds, wfds;
+    struct timeval tv;
+    struct timeval *tvp = &tv;
+    int maxfd = 0;
+    int ret;
+
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    FD_ZERO(&rfds);
+    FD_ZERO(&wfds);
+    maxfd = channel_select_setup(maxfd, &rfds, &wfds, &tv, &tvp);
+    ret = select(maxfd + 1, SELECT_TYPE_ARG234 &rfds,
+		      SELECT_TYPE_ARG234 &wfds, NULL, tvp);
+    if (ret >= 0)
+	(void)channel_select_check(ret, &rfds, &wfds);
+# endif
+#endif
+}
+
+/*
  * Execute queued up commands.
  * Invoked from the main loop when it's safe to execute received commands,
  * and during a blocking wait for ch_evalexpr().

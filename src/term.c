@@ -5465,6 +5465,7 @@ put_string_in_typebuf(
 
 	// Careful: del_typebuf() and ins_typebuf() may have reallocated
 	// typebuf.tb_buf[]!
+	typebuf_native_replace(new_slen, offset);
 	mch_memmove(typebuf.tb_buf + typebuf.tb_off + offset, string,
 							     (size_t)new_slen);
     }
@@ -6942,6 +6943,16 @@ check_termcode(
     int		i, j;
     int		idx = 0;
     int		cpo_koffset;
+    mouse_carrier_T *mouse_carrier = NULL;
+
+    if (buf == NULL)
+    {
+	int normalized = typebuf_normalize();
+	if (normalized == FAIL)
+	    return KEYLEN_CACHE_FAIL;
+	if (normalized == KEYLEN_CACHE_RETRY)
+	    return KEYLEN_CACHE_RETRY;
+    }
 
     cpo_koffset = (vim_strchr(p_cpo, CPO_KOFFSET) != NULL);
 
@@ -6967,6 +6978,8 @@ check_termcode(
 		break;
 	    tp = typebuf.tb_buf + typebuf.tb_off + offset;
 	    len = typebuf.tb_len - offset;	// length of the input
+	    if (typebuf_owner->tbo_origins[typebuf.tb_off + offset].spent)
+		continue;
 	}
 	else
 	{
@@ -7337,12 +7350,38 @@ handle_osc:
 	{
 	    char_u	bytes[6];
 	    int		num_bytes = get_bytes_from_buf(tp + slen, bytes, 4);
+	    mouse_carrier_T *carrier = NULL;
+	    bool retry;
 
 	    if (num_bytes == -1)	// not enough coordinates
 		return -1;
+	    if (buf == NULL)
+	    {
+		carrier = mouse_carrier_prepare(offset, &retry);
+		if (carrier == NULL)
+		    return -1;
+		if (retry)
+		    return check_termcode(max_offset, buf, bufsize, buflen);
+		if (slen + num_bytes > carrier->len)
+		    return 0;
+		mouse_carrier_ref(carrier);
+		mouse_carrier = carrier;
+# ifdef FEAT_EVAL
+		++mouse_decode_count;
+# endif
+	    }
 	    mouse_col = 128 * (bytes[0] - ' ' - 1) + bytes[1] - ' ' - 1;
 	    mouse_row = 128 * (bytes[2] - ' ' - 1) + bytes[3] - ' ' - 1;
 	    slen += num_bytes;
+	    if (carrier != NULL)
+	    {
+		carrier->packet_count = 0;
+		mouse_carrier_packet(carrier, 0, slen);
+		carrier->coverage = slen;
+		carrier->survivor = 0;
+		carrier->incomplete = -1;
+		carrier->complete = true;
+	    }
 	    // equal to K_MOUSEMOVE
 	    if (key_name[1] == (int)KE_MOUSEMOVE_XY)
 		key_name[1] = (int)KE_MOUSEMOVE;
@@ -7374,9 +7413,44 @@ handle_osc:
 		|| key_name[0] == KS_SGR_MOUSE
 		|| key_name[0] == KS_SGR_MOUSE_RELEASE)
 	{
-	    if (check_termcode_mouse(tp, &slen, key_name, modifiers_start, idx,
-							     &modifiers) == -1)
-		return -1;
+	    mouse_carrier_T *carrier = NULL;
+	    int mouse_result;
+	    int modoff = modifiers_start == NULL ? -1
+						 : (int)(modifiers_start - tp);
+	    bool retry;
+	    if (buf == NULL)
+	    {
+		carrier = mouse_carrier_prepare(offset, &retry);
+		if (carrier == NULL)
+		    return -1;
+		// Recovery may also change the terminal-code table.  Match again
+		// after reservation, without another allocation.
+		if (retry)
+		    return check_termcode(max_offset, buf, bufsize, buflen);
+		if (slen > carrier->len)
+		    continue;
+	    }
+	    mouse_carrier_ref(carrier);
+	    if (carrier != NULL)
+	    {
+		carrier->decoding = true;
+		mouse_carrier = carrier;
+		tp = carrier->bytes;
+		modifiers_start = modoff < 0 ? NULL : tp + modoff;
+#ifdef FEAT_EVAL
+		++mouse_decode_count;
+#endif
+	    }
+	    mouse_result = check_termcode_mouse(tp, &slen, key_name,
+				modifiers_start, idx, &modifiers, carrier);
+	    if (mouse_result == -1)
+	    {
+		int result = carrier != NULL && carrier->barrier ? 0 : -1;
+		if (carrier != NULL)
+		    carrier->decoding = false;
+		mouse_carrier_unref(carrier);
+		return result;
+	    }
 	}
 
 #ifdef FEAT_GUI
@@ -7567,6 +7641,21 @@ handle_osc:
 	    string[new_slen++] = K_SPECIAL;
 	    string[new_slen++] = key_name[0];
 	    string[new_slen++] = key_name[1];
+	}
+	if (mouse_carrier != NULL)
+	{
+	    int published;
+	    mouse_carrier_cache(mouse_carrier, string, new_slen, key, modifiers);
+#ifdef FEAT_EVAL
+	    if (mouse_cache_only_for_testing)
+	    {
+		mouse_carrier_unref(mouse_carrier);
+		return KEYLEN_CACHE_RETRY;
+	    }
+#endif
+	    published = mouse_carrier_publish(mouse_carrier);
+	    mouse_carrier_unref(mouse_carrier);
+	    return published == FAIL ? KEYLEN_CACHE_FAIL : KEYLEN_CACHE_RETRY;
 	}
 	if (put_string_in_typebuf(offset, slen, string, new_slen,
 						 buf, bufsize, buflen) == FAIL)

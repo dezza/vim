@@ -521,6 +521,8 @@ SRC = \
  evalfunc.c \
  evalvars.c \
  evalwindow.c \
+ event_core.c \
+ event_input.c \
  ex_cmds.c \
  ex_cmds2.c \
  ex_docmd.c \
@@ -659,6 +661,8 @@ OBJ = \
  [.$(DEST)]evalfunc.obj \
  [.$(DEST)]evalvars.obj \
  [.$(DEST)]evalwindow.obj \
+ [.$(DEST)]event_core.obj \
+[.$(DEST)]event_input.obj \
  [.$(DEST)]ex_cmds.obj \
  [.$(DEST)]ex_cmds2.obj \
  [.$(DEST)]ex_docmd.obj \
@@ -1108,6 +1112,14 @@ lua_env :
  ascii.h keymap.h termdefs.h macros.h option.h structs.h \
  regexp.h gui.h beval.h alloc.h ex_cmds.h spell.h \
  proto.h errors.h globals.h
+[.$(DEST)]event_core.obj : event_core.c event_core.h vim.h \
+ [.$(DEST)]config.h feature.h os_unix.h ascii.h keymap.h termdefs.h \
+ macros.h option.h structs.h regexp.h gui.h beval.h alloc.h ex_cmds.h \
+ spell.h proto.h errors.h globals.h
+[.$(DEST)]event_input.obj : event_input.c event_input.h vim.h \
+ [.$(DEST)]config.h feature.h os_unix.h ascii.h keymap.h termdefs.h \
+ macros.h option.h structs.h regexp.h gui.h beval.h alloc.h ex_cmds.h \
+ spell.h proto.h errors.h globals.h
 [.$(DEST)]ex_cmds.obj : ex_cmds.c vim.h [.$(DEST)]config.h feature.h os_unix.h \
  ascii.h keymap.h termdefs.h macros.h structs.h regexp.h \
  gui.h beval.h option.h ex_cmds.h proto.h \
@@ -1391,7 +1403,8 @@ lua_env :
 [.$(DEST)]typval.obj : typval.c vim.h [.$(DEST)]config.h feature.h os_unix.h   \
  ascii.h keymap.h termdefs.h macros.h structs.h regexp.h gui.h beval.h \
  option.h ex_cmds.h proto.h errors.h globals.h
-[.$(DEST)]ui.obj : ui.c vim.h [.$(DEST)]config.h feature.h os_unix.h   \
+[.$(DEST)]ui.obj : ui.c event_core.h vim.h [.$(DEST)]config.h \
+ feature.h os_unix.h   \
  ascii.h keymap.h termdefs.h macros.h structs.h regexp.h gui.h beval.h \
  option.h ex_cmds.h proto.h errors.h globals.h
 [.$(DEST)]undo.obj : undo.c vim.h [.$(DEST)]config.h feature.h os_unix.h   \

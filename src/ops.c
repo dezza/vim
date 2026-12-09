@@ -1748,6 +1748,9 @@ op_insert(oparg_T *oap, long count1)
 
     t1 = oap->start;
     start_insert = curwin->w_cursor;
+    // Operator entry: no yield permission (the block-replication frame
+    // below has no continuation), so edit() keeps legacy blocking reads
+    // and always returns here with the session complete.
     (void)edit(NUL, FALSE, (linenr_T)count1);
 
     // When a tab was inserted, and the characters in front of the tab
@@ -1957,6 +1960,8 @@ op_change(oparg_T *oap)
     int save_finish_op = finish_op;
     finish_op = FALSE;
 
+    // Operator entry: no yield permission (the block-change frame below
+    // has no continuation), so edit() keeps legacy blocking reads.
     retval = edit(NUL, FALSE, (linenr_T)1);
 
     finish_op = save_finish_op;

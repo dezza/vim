@@ -461,7 +461,7 @@ spell_check_sps(void)
  * When "count" is non-zero use that suggestion.
  */
     void
-spell_suggest(int count)
+spell_suggest(int count, cmdarg_T *cap)
 {
     char_u	*line = NULL;
     pos_T	prev_cursor = curwin->w_cursor;
@@ -479,9 +479,16 @@ spell_suggest(int count)
     int		msg_scroll_save = msg_scroll;
     int		wo_spell_save = curwin->w_p_spell;
 
+    if (!visual_commit_check(cap))
+	return;
     if (!curwin->w_p_spell)
     {
 	parse_spelllang(curwin);
+	// SpellFileMissing can change the selected buffer/window.  Reject
+	// before enabling spell or choosing selection versus cursor text.
+	if (!visual_commit_check(cap))
+	    return;
+	wo_spell_save = curwin->w_p_spell;
 	curwin->w_p_spell = TRUE;
     }
     // Autocommands may have changed the buffer and made the cursor invalid

@@ -16,6 +16,7 @@
  */
 
 #include "vim.h"
+#include "event_core.h"
 
     void
 ui_write(char_u *s, int len, int console UNUSED)
@@ -70,6 +71,7 @@ ui_write(char_u *s, int len, int console UNUSED)
  * here for the next call.
  */
 static char_u *ta_str = NULL;
+static input_origin_T *ta_origins = NULL;
 static int ta_off;	// offset for next char to use when ta_str != NULL
 static int ta_len;	// length of ta_str when it's not NULL
 static bool breakcheck_recursive = false;	// true while inside ui_breakcheck_force()
@@ -78,28 +80,103 @@ static bool breakcheck_recursive = false;	// true while inside ui_breakcheck_for
 ui_inchar_undo(char_u *s, int len)
 {
     char_u  *new;
+    input_origin_T *new_origins;
+    input_origin_T *read_origins;
     int	    newlen;
+    int remaining = ta_str == NULL ? 0 : ta_len - ta_off;
+    input_origin_T *old_origins = ta_origins;
+    int old_off = ta_off;
+    long_u old_identity = remaining == 0 ? 0 : ta_origins[ta_off].identity;
+    typebuf_owner_T *owner = typebuf_owner;
+    int change_cnt = typebuf.tb_change_cnt;
+    bool from_typebuf = typebuf.tb_buf != NULL
+				     && s == typebuf.tb_buf + typebuf.tb_off;
 
-    newlen = len;
-    if (ta_str != NULL)
-	newlen += ta_len - ta_off;
-    new = alloc(newlen);
-    if (new == NULL)
+    if (len < 0 || remaining > INT_MAX - len)
 	return;
+    newlen = len;
+    newlen += remaining;
+    if ((size_t)newlen > (size_t)INT_MAX / (sizeof(input_origin_T) + 1))
+	return;
+    typebuf_owner_ref(owner);
+    new_origins = (input_origin_T *)alloc(
+				newlen * (sizeof(input_origin_T) + 1));
+    if (new_origins == NULL || ta_origins != old_origins || ta_off != old_off
+	    || (remaining > 0 && (ta_len - ta_off != remaining
+			     || ta_origins[ta_off].identity != old_identity))
+	    || (from_typebuf && (typebuf_owner != owner || owner->tbo_closed
+				       || typebuf.tb_change_cnt != change_cnt)))
+    {
+	vim_free(new_origins);
+	typebuf_owner_unref(owner);
+	return;
+    }
+    new = (char_u *)(new_origins + newlen);
+    read_origins = from_typebuf && len <= typebuf.tb_len
+	    ? owner->tbo_origins + typebuf.tb_off : ui_input_origins(s, len);
+    if (read_origins != NULL)
+    {
+	mch_memmove(new_origins + remaining, read_origins,
+						len * sizeof(input_origin_T));
+	input_origins_ref(new_origins + remaining, len);
+    }
+    else
+	input_origin_unknown(new_origins + remaining, len);
 
     if (ta_str != NULL)
     {
-	mch_memmove(new, ta_str + ta_off, (size_t)(ta_len - ta_off));
-	mch_memmove(new + ta_len - ta_off, s, (size_t)len);
-	vim_free(ta_str);
+	mch_memmove(new, ta_str + ta_off, (size_t)remaining);
+	mch_memmove(new_origins, ta_origins + ta_off,
+					  remaining * sizeof(input_origin_T));
+	mch_memmove(new + remaining, s, (size_t)len);
+	vim_free(ta_origins);
     }
     else
 	mch_memmove(new, s, (size_t)len);
     ta_str = new;
+    ta_origins = new_origins;
     ta_len = newlen;
     ta_off = 0;
+    typebuf_owner_unref(owner);
 }
 #endif
+
+#ifdef USE_INPUT_BUF
+# if defined(FEAT_JOB_CHANNEL) || defined(FEAT_CLIENTSERVER)
+#  define INBUFLEN 4096
+# else
+#  define INBUFLEN 250
+# endif
+static char_u *origin_read_buf;
+static int origin_read_len;
+static input_origin_T origin_read[INBUFLEN + MAX_KEY_CODE_LEN];
+#endif
+
+    input_origin_T *
+ui_input_origins(char_u *buf UNUSED, int len UNUSED)
+{
+#ifdef USE_INPUT_BUF
+    if (origin_read_buf == buf && origin_read_len == len)
+	return origin_read;
+#endif
+    return NULL;
+}
+
+    void
+ui_input_origins_transferred(void)
+{
+#ifdef USE_INPUT_BUF
+    for (int i = 0; i < origin_read_len; ++i)
+    {
+	input_origin_T *origin = &origin_read[i];
+	if (origin->mouse_producer)
+	{
+	    --origin->mouse_link->producers;
+	    origin->mouse_producer = false;
+	}
+    }
+#endif
+}
 
 /*
  * ui_inchar(): low level input function.
@@ -122,6 +199,12 @@ ui_inchar(
     int		tb_change_cnt)
 {
     int		retval = 0;
+    (void)mouse_input_prepare((size_t)maxlen * 3 + 512);
+#ifdef USE_INPUT_BUF
+    input_origins_unref(origin_read, origin_read_len, false);
+    origin_read_buf = NULL;
+    origin_read_len = 0;
+#endif
 
 #if defined(FEAT_GUI) && (defined(UNIX) || defined(VMS))
     /*
@@ -129,15 +212,26 @@ ui_inchar(
      */
     if (ta_str != NULL)
     {
-	if (maxlen >= ta_len - ta_off)
+	retval = maxlen < ta_len - ta_off ? maxlen : ta_len - ta_off;
+	mch_memmove(buf, ta_str + ta_off, (size_t)retval);
+# ifdef USE_INPUT_BUF
+	if (retval <= (int)(sizeof(origin_read) / sizeof(origin_read[0])))
 	{
-	    mch_memmove(buf, ta_str + ta_off, (size_t)ta_len);
-	    VIM_CLEAR(ta_str);
-	    return ta_len;
+	    mch_memmove(origin_read, ta_origins + ta_off,
+					       retval * sizeof(input_origin_T));
+	    origin_read_buf = buf;
+	    origin_read_len = retval;
+	    input_origins_ref(origin_read, retval);
 	}
-	mch_memmove(buf, ta_str + ta_off, (size_t)maxlen);
-	ta_off += maxlen;
-	return maxlen;
+# endif
+	input_origins_unref(ta_origins + ta_off, retval, false);
+	ta_off += retval;
+	if (ta_off == ta_len)
+	{
+	    VIM_CLEAR(ta_origins);
+	    ta_str = NULL;
+	}
+	return retval;
     }
 #endif
 
@@ -276,6 +370,7 @@ inchar_loop(
     int		interrupted = FALSE;
     int		did_call_wait_func = FALSE;
     int		did_start_blocking = FALSE;
+    vim_loop_wait_result_T wait_result;
     long	wait_time;
     long	elapsed_time = 0;
 # ifdef ELAPSED_FUNC
@@ -428,7 +523,9 @@ inchar_loop(
 	// Wait for a character to be typed or another event, such as the winch
 	// signal or an event on the monitored file descriptors.
 	did_call_wait_func = TRUE;
-	if (wait_func(wait_time, &interrupted, FALSE))
+	vim_loop_legacy_wait(vim_loop_monotonic_clock(), wait_func, wait_time,
+					 &interrupted, FALSE, &wait_result);
+	if (wait_result.input_ready)
 	{
 	    // If input was put directly in typeahead buffer bail out here.
 	    if (typebuf_changed(tb_change_cnt))
@@ -791,19 +888,19 @@ ui_breakcheck_force(int force)
  * descriptions which would otherwise overflow.  The buffer is considered full
  * when only this extra space (or part of it) remains.
  */
-# if defined(FEAT_JOB_CHANNEL) || defined(FEAT_CLIENTSERVER)
-   /*
-    * NetBeans stuffs debugger commands into the input buffer.
-    * This requires a larger buffer...
-    * (Madsen) Go with this for remote input as well ...
-    */
-#  define INBUFLEN 4096
-# else
-#  define INBUFLEN 250
-# endif
-
 static char_u	inbuf[INBUFLEN + MAX_KEY_CODE_LEN];
 static int	inbufcount = 0;	    // number of chars in inbuf[]
+static input_origin_T inbuf_origins[sizeof(inbuf)];
+static long_u inbuf_generation;
+static char_u *rest;
+static int restlen;
+static input_origin_T rest_origins[INBUFLEN];
+
+typedef struct
+{
+    garray_T buffer;
+    input_origin_T origins[sizeof(inbuf)];
+} input_save_T;
 
 /*
  * vim_is_input_buf_full(), vim_is_input_buf_empty(), add_to_input_buf(), and
@@ -840,26 +937,54 @@ vim_used_in_input_buf(void)
 # endif
 
 /*
- * Return the current contents of the input buffer and make it empty.
- * The returned pointer must be passed to set_input_buf() later.
+ * Allocate snapshot storage without changing current input.  Reserve the full
+ * input capacity: allocation recovery can add input before the snapshot.
  */
     char_u *
-get_input_buf(void)
+alloc_input_buf(void)
 {
     garray_T	*gap;
 
-    // We use a growarray to store the data pointer and the length.
-    gap = ALLOC_ONE(garray_T);
+    gap = (garray_T *)ALLOC_ONE_ID(input_save_T, aid_input_save);
+    if (gap == NULL)
+	return NULL;
+    gap->ga_data = alloc_id(sizeof(inbuf), aid_input_save_buffer);
+    if (gap->ga_data == NULL)
+    {
+	vim_free(gap);
+	return NULL;
+    }
+    gap->ga_len = 0;
+    return (char_u *)gap;
+}
+
+/*
+ * Snapshot current input into prepared storage, without allocation.
+ */
+    void
+get_input_buf(char_u *p)
+{
+    garray_T *gap = (garray_T *)p;
+
+    mch_memmove(gap->ga_data, inbuf, (size_t)inbufcount);
+    mch_memmove(((input_save_T *)p)->origins, inbuf_origins,
+					inbufcount * sizeof(input_origin_T));
+    input_origins_ref(((input_save_T *)p)->origins, inbufcount);
+    gap->ga_len = inbufcount;
+    trash_input_buf();
+}
+
+    void
+free_input_buf(char_u *p)
+{
+    garray_T *gap = (garray_T *)p;
+
     if (gap != NULL)
     {
-	// Add one to avoid a zero size.
-	gap->ga_data = alloc(inbufcount + 1);
-	if (gap->ga_data != NULL)
-	    mch_memmove(gap->ga_data, inbuf, (size_t)inbufcount);
-	gap->ga_len = inbufcount;
+	input_origins_unref(((input_save_T *)p)->origins, gap->ga_len, false);
+	vim_free(gap->ga_data);
+	vim_free(gap);
     }
-    trash_input_buf();
-    return (char_u *)gap;
 }
 
 /*
@@ -877,20 +1002,28 @@ set_input_buf(char_u *p, int overwrite)
 
     if (gap->ga_data != NULL)
     {
+	++inbuf_generation;
 	if (overwrite || inbufcount + gap->ga_len >= INBUFLEN)
 	{
+	    input_origins_unref(inbuf_origins, inbufcount, false);
 	    mch_memmove(inbuf, gap->ga_data, gap->ga_len);
+	    mch_memmove(inbuf_origins, ((input_save_T *)p)->origins,
+					 gap->ga_len * sizeof(input_origin_T));
 	    inbufcount = gap->ga_len;
 	}
 	else
 	{
 	    mch_memmove(inbuf + gap->ga_len, inbuf, inbufcount);
+	    mch_memmove(inbuf_origins + gap->ga_len, inbuf_origins,
+					  inbufcount * sizeof(input_origin_T));
 	    mch_memmove(inbuf, gap->ga_data, gap->ga_len);
+	    mch_memmove(inbuf_origins, ((input_save_T *)p)->origins,
+					 gap->ga_len * sizeof(input_origin_T));
 	    inbufcount += gap->ga_len;
 	}
-	vim_free(gap->ga_data);
     }
-    vim_free(gap);
+    gap->ga_len = 0; // snapshot references moved into the restored input
+    free_input_buf(p);
 }
 
 /*
@@ -904,6 +1037,8 @@ add_to_input_buf(char_u *s, int len)
     if (inbufcount + len > INBUFLEN + MAX_KEY_CODE_LEN)
 	return;	    // Shouldn't ever happen!
 
+    input_origin_new(inbuf_origins + inbufcount, s, len);
+    ++inbuf_generation;
     while (len--)
 	inbuf[inbufcount++] = *s++;
 }
@@ -915,17 +1050,25 @@ add_to_input_buf(char_u *s, int len)
 add_to_input_buf_csi(char_u *str, int len)
 {
     int		i;
-    char_u	buf[2];
 
     for (i = 0; i < len; ++i)
     {
-	add_to_input_buf(str + i, 1);
+	int stored = str[i] == CSI ? 3 : 1;
+	if (inbufcount + stored > (int)sizeof(inbuf))
+	    return;
+	input_origin_new(inbuf_origins + inbufcount, str + i, 1);
+	++inbuf_generation;
+	inbuf[inbufcount++] = str[i];
 	if (str[i] == CSI)
 	{
 	    // Turn CSI into K_CSI.
-	    buf[0] = KS_EXTRA;
-	    buf[1] = (int)KE_CSI;
-	    add_to_input_buf(buf, 2);
+	    inbuf[inbufcount] = KS_EXTRA;
+	    inbuf[inbufcount + 1] = (int)KE_CSI;
+	    inbuf_origins[inbufcount] = inbuf_origins[inbufcount - 1];
+	    inbuf_origins[inbufcount + 1] = inbuf_origins[inbufcount - 1];
+	    input_origins_ref(inbuf_origins + inbufcount, 2);
+	    inbufcount += 2;
+	    input_origin_identity(inbuf_origins + inbufcount - 3, 3);
 	}
     }
 }
@@ -936,6 +1079,8 @@ add_to_input_buf_csi(char_u *str, int len)
     void
 trash_input_buf(void)
 {
+    input_origins_unref(inbuf_origins, inbufcount, false);
+    ++inbuf_generation;
     inbufcount = 0;
 }
 
@@ -951,22 +1096,32 @@ read_from_input_buf(char_u *buf, long maxlen)
     if (maxlen > inbufcount)
 	maxlen = inbufcount;
     mch_memmove(buf, inbuf, (size_t)maxlen);
+    input_origins_unref(origin_read, origin_read_len, true);
+    mch_memmove(origin_read, inbuf_origins, maxlen * sizeof(input_origin_T));
+    origin_read_buf = buf;
+    origin_read_len = (int)maxlen;
+    ++inbuf_generation;
     inbufcount -= maxlen;
     // check "maxlen" to avoid clang warning
     if (inbufcount > 0 && maxlen > 0)
+    {
 	mch_memmove(inbuf, inbuf + maxlen, (size_t)inbufcount);
+	mch_memmove(inbuf_origins, inbuf_origins + maxlen,
+					 inbufcount * sizeof(input_origin_T));
+    }
     return (int)maxlen;
 }
 
     void
 fill_input_buf(int exit_on_error UNUSED)
 {
+    (void)mouse_input_prepare(INBUFLEN + MAX_KEY_CODE_LEN);
 # if defined(UNIX) || defined(VMS) || defined(MACOS_X)
     int		len;
     int		try;
     static int	did_read_something = FALSE;
-    static char_u *rest = NULL;	    // unconverted rest of previous read
-    static int	restlen = 0;
+    input_origin_T converted[INBUFLEN];
+    input_origin_T source_origins[INBUFLEN];
     int		unconverted;
 # endif
 
@@ -1001,12 +1156,16 @@ fill_input_buf(int exit_on_error UNUSED)
 	else
 	    unconverted = restlen;
 	mch_memmove(inbuf + inbufcount, rest, unconverted);
+	mch_memmove(inbuf_origins + inbufcount, rest_origins,
+					unconverted * sizeof(input_origin_T));
 	if (unconverted == restlen)
 	    VIM_CLEAR(rest);
 	else
 	{
 	    restlen -= unconverted;
 	    mch_memmove(rest, rest + unconverted, restlen);
+	    mch_memmove(rest_origins, rest_origins + unconverted,
+					     restlen * sizeof(input_origin_T));
 	}
 	inbufcount += unconverted;
     }
@@ -1060,11 +1219,16 @@ fill_input_buf(int exit_on_error UNUSED)
     if (len <= 0 && !got_int)
 	read_error_exit();
     if (len > 0)
+    {
 	did_read_something = TRUE;
+	input_origin_new(inbuf_origins + inbufcount, inbuf + inbufcount, len);
+    }
     if (got_int)
     {
 	// Interrupted, pretend a CTRL-C was typed.
+	input_origins_unref(inbuf_origins, inbufcount, false);
 	inbuf[0] = 3;
+	vim_memset(inbuf_origins, 0, sizeof(input_origin_T));
 	inbufcount = 1;
     }
     else
@@ -1080,9 +1244,31 @@ fill_input_buf(int exit_on_error UNUSED)
 	if (input_conv.vc_type != CONV_NONE)
 	{
 	    inbufcount -= unconverted;
-	    len = convert_input_safe(inbuf + inbufcount,
-				     len + unconverted, INBUFLEN - inbufcount,
-				       rest == NULL ? &rest : NULL, &restlen);
+	    int source_len = len + unconverted;
+	    int source_off = inbufcount;
+	    long_u generation = inbuf_generation;
+	    mch_memmove(source_origins, inbuf_origins + source_off,
+					 source_len * sizeof(input_origin_T));
+	    input_origins_ref(source_origins, source_len);
+	    len = convert_input_safe_origins(inbuf + inbufcount,
+				     source_len, INBUFLEN - inbufcount,
+				       rest == NULL ? &rest : NULL, &restlen,
+				       source_origins, rest_origins,
+				       converted);
+	    // Recovery may have consumed or replaced raw input during conversion.
+	    if (generation != inbuf_generation)
+	    {
+		input_origins_unref(source_origins, len, false);
+		input_origin_unknown(source_origins, len);
+		if (rest != NULL)
+		{
+		    input_origins_unref(rest_origins, restlen, false);
+		    input_origin_unknown(rest_origins, restlen);
+		}
+	    }
+	    input_origins_unref(inbuf_origins + source_off, source_len, false);
+	    mch_memmove(inbuf_origins + source_off, source_origins,
+						len * sizeof(input_origin_T));
 	}
 	while (len > 0)
 	{
@@ -1104,17 +1290,104 @@ fill_input_buf(int exit_on_error UNUSED)
 						       "\033[67;5u", 7) == 0)))
 	    {
 		// remove everything typed before the CTRL-C
+		input_origins_unref(inbuf_origins, inbufcount, false);
 		mch_memmove(inbuf, inbuf + inbufcount, (size_t)(len));
+		mch_memmove(inbuf_origins, inbuf_origins + inbufcount,
+						len * sizeof(input_origin_T));
 		inbufcount = 0;
 		got_int = TRUE;
 	    }
 	    --len;
 	    ++inbufcount;
 	}
+	++inbuf_generation;
     }
 # endif // UNIX || VMS || MACOS_X
 }
+
+# ifdef FEAT_EVAL
+/* Feed converter fragments without relying on the host terminal encoding. */
+    void
+test_feedinput_conversion(char_u *str, int len, int conversion)
+{
+    static char_u *rest;
+    static int restlen;
+    static input_origin_T rest_origins[INBUFLEN];
+    char_u bytes[INBUFLEN];
+    input_origin_T origins[INBUFLEN];
+    input_origin_T converted[INBUFLEN];
+    vimconv_T saved = input_conv;
+
+    if (conversion == 0)
+    {
+	input_origins_unref(rest_origins, restlen, false);
+	VIM_CLEAR(rest);
+	restlen = 0;
+	return;
+    }
+    if (len + restlen > INBUFLEN)
+	return;
+    if (rest != NULL)
+    {
+	mch_memmove(bytes, rest, restlen);
+	mch_memmove(origins, rest_origins, restlen * sizeof(input_origin_T));
+	VIM_CLEAR(rest);
+    }
+    mch_memmove(bytes + restlen, str, len);
+    input_origin_new(origins + restlen, str, len);
+    len += restlen;
+    restlen = 0;
+    input_conv.vc_type = conversion == 1 ? CONV_TO_UTF8 : CONV_TO_LATIN1;
+    if (conversion == 3)
+    {
+	vim_memset(&input_conv, 0, sizeof(input_conv));
+	(void)convert_setup(&input_conv, (char_u *)"latin2", (char_u *)"utf-8");
+    }
+    len = convert_input_safe_origins(bytes, len, INBUFLEN, &rest, &restlen,
+					 origins, rest_origins, converted);
+    if (conversion == 3)
+	(void)convert_setup(&input_conv, NULL, NULL);
+    input_conv = saved;
+    if (inbufcount + len <= (int)sizeof(inbuf))
+    {
+	mch_memmove(inbuf + inbufcount, bytes, len);
+	mch_memmove(inbuf_origins + inbufcount, origins,
+						len * sizeof(input_origin_T));
+	inbufcount += len;
+	++inbuf_generation;
+    }
+}
+# endif
 #endif // USE_INPUT_BUF
+
+#ifdef EXITFREE
+    void
+free_mouse_ui(void)
+{
+# ifdef USE_INPUT_BUF
+    trash_input_buf();
+    input_origins_unref(origin_read, origin_read_len, false);
+    origin_read_len = 0;
+    origin_read_buf = NULL;
+    if (rest != NULL)
+    {
+	input_origins_unref(rest_origins, restlen, false);
+	VIM_CLEAR(rest);
+    }
+#  ifdef FEAT_EVAL
+    test_feedinput_conversion(NULL, 0, 0);
+#  endif
+# endif
+# if defined(UNIX) || defined(VMS) || defined(MSWIN)
+    if (ta_origins != NULL)
+    {
+	input_origins_unref(ta_origins + ta_off, ta_len - ta_off, false);
+	VIM_CLEAR(ta_origins);
+	ta_str = NULL;
+    }
+# endif
+}
+#endif
 
 /*
  * Exit because of an input read error.

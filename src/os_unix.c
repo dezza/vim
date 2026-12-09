@@ -19,6 +19,7 @@
  */
 
 #include "vim.h"
+#include "event_unix.h"
 
 #ifdef FEAT_MZSCHEME
 # include "if_mzsch.h"
@@ -6607,6 +6608,70 @@ WaitForCharOrMouse(long msec, int *interrupted, int ignore_input)
     return avail;
 }
 
+/*
+ * PR02 integration points for the native Unix wait provider (event_unix.c).
+ * Each wraps small static state beside it so the provider preserves the
+ * exact legacy readiness coverage.  No policy lives here.
+ */
+    int
+vim_unix_gpm_fd(void)
+{
+#ifdef FEAT_MOUSE_GPM
+    return (gpm_flag && gpm_fd >= 0) ? gpm_fd : -1;
+#else
+    return -1;
+#endif
+}
+
+    int
+vim_unix_gpm_process(void)
+{
+#ifdef FEAT_MOUSE_GPM
+    return mch_gpm_process();
+#else
+    return 0;
+#endif
+}
+
+    void
+vim_unix_gpm_close(void)
+{
+#ifdef FEAT_MOUSE_GPM
+    gpm_close();
+#endif
+}
+
+    void
+vim_unix_handle_eintr_signals(void)
+{
+#ifdef EINTR
+    if (got_tstp && !in_mch_suspend)
+    {
+	exarg_T ea;
+
+	ea.forceit = TRUE;
+	ex_stop(&ea);
+	got_tstp = FALSE;
+    }
+
+    if (do_resize)
+	handle_resize();
+#endif
+}
+
+    int
+vim_unix_xterm_fd(void)
+{
+#ifdef FEAT_XCLIPBOARD
+    if (xterm_Shell != (Widget)0)
+    {
+	may_restore_x11_clipboard();
+	return ConnectionNumber(xterm_dpy);
+    }
+#endif
+    return -1;
+}
+
 #ifndef VMS
 /*
  * Wait "msec" msec until a character is available from file descriptor "fd".
@@ -6621,395 +6686,26 @@ WaitForCharOrMouse(long msec, int *interrupted, int ignore_input)
     static int
 RealWaitForChar(int fd, long msec, int *check_for_gpm UNUSED, int *interrupted)
 {
-    int		ret;
-    int		result;
-# if defined(FEAT_XCLIPBOARD) || defined(USE_XSMP) || defined(FEAT_MZSCHEME)
-    static int	busy = FALSE;
+    vim_loop_unix_provider_T state;
+    vim_loop_T loop;
+    vim_loop_wait_request_T request;
+    vim_loop_wait_result_T result;
 
-    // May retry getting characters after an event was handled.
-#  define MAY_LOOP
+    /* The provider services GPM readiness internally, so there is no
+     * outer flag to raise here anymore.  This preserves the observable
+     * behavior: mouse events are processed and input is rechecked. */
+    if (check_for_gpm != NULL)
+	*check_for_gpm = FALSE;
 
-#  ifdef ELAPSED_FUNC
-    // Remember at what time we started, so that we know how much longer we
-    // should wait after being interrupted.
-    long	start_msec = msec;
-    elapsed_T	start_tv;
-
-    if (msec > 0)
-	ELAPSED_INIT(start_tv);
-#  endif
-
-    // Handle being called recursively.  This may happen for the session
-    // manager stuff, it may save the file, which does a breakcheck.
-    if (busy)
-	return 0;
-# endif
-
-# ifdef MAY_LOOP
-    for (;;)
-# endif
-    {
-# ifdef MAY_LOOP
-	int		finished = TRUE; // default is to 'loop' just once
-#  ifdef FEAT_MZSCHEME
-	int		mzquantum_used = FALSE;
-#  endif
-# endif
-# ifdef FEAT_WAYLAND
-	int		wayland_fd = -1;
-# endif
-# ifndef HAVE_SELECT
-			// each channel may use in, out and err
-	struct pollfd   fds[7 + 3 * MAX_OPEN_CHANNELS + 2 * MAX_CLIENT_CHANNELS];
-	int		nfd;
-#  ifdef FEAT_WAYLAND_CLIPBOARD
-	int             wayland_idx = -1;
-#  endif
-#  ifdef FEAT_XCLIPBOARD
-	int		xterm_idx = -1;
-#  endif
-#  ifdef FEAT_MOUSE_GPM
-	int		gpm_idx = -1;
-#  endif
-#  ifdef USE_XSMP
-	int		xsmp_idx = -1;
-#  endif
-	int		towait = (int)msec;
-
-#  ifdef FEAT_MZSCHEME
-	mzvim_check_threads();
-	if (mzthreads_allowed() && p_mzq > 0 && (msec < 0 || msec > p_mzq))
-	{
-	    towait = (int)p_mzq;    // don't wait longer than 'mzquantum'
-	    mzquantum_used = TRUE;
-	}
-#  endif
-	fds[0].fd = fd;
-	fds[0].events = POLLIN;
-	nfd = 1;
-
-#  ifdef FEAT_WAYLAND
-	if ((wayland_fd = wayland_prepare_read()) >= 0)
-	{
-	    wayland_idx = nfd;
-	    fds[nfd].fd = wayland_fd;
-	    fds[nfd].events = POLLIN;
-	    nfd++;
-	}
-#  endif
-#  ifdef FEAT_XCLIPBOARD
-	may_restore_clipboard();
-	if (xterm_Shell != (Widget)0)
-	{
-	    xterm_idx = nfd;
-	    fds[nfd].fd = ConnectionNumber(xterm_dpy);
-	    fds[nfd].events = POLLIN;
-	    nfd++;
-	}
-#  endif
-#  ifdef FEAT_MOUSE_GPM
-	if (check_for_gpm != NULL && gpm_flag && gpm_fd >= 0)
-	{
-	    gpm_idx = nfd;
-	    fds[nfd].fd = gpm_fd;
-	    fds[nfd].events = POLLIN;
-	    nfd++;
-	}
-#  endif
-#  ifdef USE_XSMP
-	if (xsmp_icefd != -1)
-	{
-	    xsmp_idx = nfd;
-	    fds[nfd].fd = xsmp_icefd;
-	    fds[nfd].events = POLLIN;
-	    nfd++;
-	}
-#  endif
-#  ifdef FEAT_JOB_CHANNEL
-	nfd = channel_poll_setup(nfd, &fds, &towait);
-#  endif
-	if (interrupted != NULL)
-	    *interrupted = FALSE;
-
-	ret = poll(fds, nfd, towait);
-
-	result = ret > 0 && (fds[0].revents & POLLIN);
-	if (result == 0 && interrupted != NULL && ret > 0)
-	    *interrupted = TRUE;
-
-#  ifdef FEAT_MZSCHEME
-	if (ret == 0 && mzquantum_used)
-	    // MzThreads scheduling is required and timeout occurred
-	    finished = FALSE;
-#  endif
-
-#  ifdef FEAT_WAYLAND
-	if (wayland_idx >= 0)
-	    wayland_poll_check(fds[wayland_idx].revents);
-#  endif
-
-#  ifdef FEAT_XCLIPBOARD
-	if (xterm_Shell != (Widget)0 && (fds[xterm_idx].revents & POLLIN))
-	{
-	    xterm_update();      // Maybe we should hand out clipboard
-	    if (--ret == 0 && !input_available())
-		// Try again
-		finished = FALSE;
-	}
-#  endif
-#  ifdef FEAT_MOUSE_GPM
-	if (gpm_idx >= 0 && (fds[gpm_idx].revents & POLLIN))
-	    *check_for_gpm = 1;
-#  endif
-#  ifdef USE_XSMP
-	if (xsmp_idx >= 0 && (fds[xsmp_idx].revents & (POLLIN | POLLHUP)))
-	{
-	    if (fds[xsmp_idx].revents & POLLIN)
-	    {
-		busy = TRUE;
-		xsmp_handle_requests();
-		busy = FALSE;
-	    }
-	    else if (fds[xsmp_idx].revents & POLLHUP)
-	    {
-		if (p_verbose > 0)
-		    verb_msg(_("XSMP lost ICE connection"));
-		xsmp_close();
-	    }
-	    if (--ret == 0)
-		finished = FALSE;	// Try again
-	}
-#  endif
-#  ifdef FEAT_JOB_CHANNEL
-	// also call when ret == 0, we may be polling a keep-open channel
-	if (ret >= 0)
-	    channel_poll_check(ret, &fds);
-#  endif
-
-# else // HAVE_SELECT
-
-	struct timeval  tv;
-	struct timeval	*tvp;
-	// These are static because they can take 8 Kbyte each and cause the
-	// signal stack to run out with -O3.
-	static fd_set	rfds, wfds, efds;
-	int		maxfd;
-	long		towait = msec;
-
-#  ifdef FEAT_MZSCHEME
-	mzvim_check_threads();
-	if (mzthreads_allowed() && p_mzq > 0 && (msec < 0 || msec > p_mzq))
-	{
-	    towait = p_mzq;	// don't wait longer than 'mzquantum'
-	    mzquantum_used = TRUE;
-	}
-#  endif
-
-	if (towait >= 0)
-	{
-	    tv.tv_sec = towait / 1000;
-	    tv.tv_usec = (towait % 1000) * (1000000/1000);
-	    tvp = &tv;
-	}
-	else
-	    tvp = NULL;
-
-	/*
-	 * Select on ready for reading and exceptional condition (end of file).
-	 */
-select_eintr:
-	FD_ZERO(&rfds);
-	FD_ZERO(&wfds);
-	FD_ZERO(&efds);
-	FD_SET(fd, &rfds);
-#  ifndef __QNX__
-	// For QNX select() always returns 1 if this is set.  Why?
-	FD_SET(fd, &efds);
-#  endif
-	maxfd = fd;
-
-#  ifdef FEAT_WAYLAND
-	if ((wayland_fd = wayland_prepare_read()) >= 0)
-	{
-	    FD_SET(wayland_fd, &rfds);
-
-	    if (maxfd < wayland_fd)
-		maxfd = wayland_fd;
-	}
-#  endif
-
-#  ifdef FEAT_XCLIPBOARD
-	may_restore_x11_clipboard();
-	if (xterm_Shell != (Widget)0)
-	{
-	    FD_SET(ConnectionNumber(xterm_dpy), &rfds);
-	    if (maxfd < ConnectionNumber(xterm_dpy))
-		maxfd = ConnectionNumber(xterm_dpy);
-
-	    // An event may have already been read but not handled.  In
-	    // particularly, XFlush may cause this.
-	    xterm_update();
-	}
-#  endif
-#  ifdef FEAT_MOUSE_GPM
-	if (check_for_gpm != NULL && gpm_flag && gpm_fd >= 0)
-	{
-	    FD_SET(gpm_fd, &rfds);
-	    FD_SET(gpm_fd, &efds);
-	    if (maxfd < gpm_fd)
-		maxfd = gpm_fd;
-	}
-#  endif
-#  ifdef USE_XSMP
-	if (xsmp_icefd != -1)
-	{
-	    FD_SET(xsmp_icefd, &rfds);
-	    FD_SET(xsmp_icefd, &efds);
-	    if (maxfd < xsmp_icefd)
-		maxfd = xsmp_icefd;
-	}
-#  endif
-#  ifdef FEAT_JOB_CHANNEL
-	maxfd = channel_select_setup(maxfd, &rfds, &wfds, &tv, &tvp);
-#  endif
-	if (interrupted != NULL)
-	    *interrupted = FALSE;
-
-	ret = select(maxfd + 1, SELECT_TYPE_ARG234 &rfds,
-		      SELECT_TYPE_ARG234 &wfds, SELECT_TYPE_ARG234 &efds, tvp);
-	result = ret > 0 && FD_ISSET(fd, &rfds);
-	if (result)
-	    --ret;
-	else if (interrupted != NULL && ret > 0)
-	    *interrupted = TRUE;
-
-#  ifdef EINTR
-	if (ret == -1 && errno == EINTR)
-	{
-	    // Check whether the EINTR is caused by SIGTSTP
-	    if (got_tstp && !in_mch_suspend)
-	    {
-		exarg_T ea;
-
-		ea.forceit = TRUE;
-		ex_stop(&ea);
-		got_tstp = FALSE;
-	    }
-
-	    // Check whether window has been resized, EINTR may be caused by
-	    // SIGWINCH.
-	    if (do_resize)
-	    {
-#   ifdef FEAT_EVAL
-		ch_log(NULL, "calling handle_resize() in RealWaitForChar()");
-#   endif
-		handle_resize();
-	    }
-
-	    // Interrupted by a signal, need to try again.  We ignore msec
-	    // here, because we do want to check even after a timeout if
-	    // characters are available.  Needed for reading output of an
-	    // external command after the process has finished.
-	    goto select_eintr;
-	}
-#  endif
-#  ifdef __TANDEM
-	if (ret == -1 && errno == ENOTSUP)
-	{
-	    FD_ZERO(&rfds);
-	    FD_ZERO(&efds);
-	    ret = 0;
-	}
-#  endif
-#  ifdef FEAT_MZSCHEME
-	if (ret == 0 && mzquantum_used)
-	    // loop if MzThreads must be scheduled and timeout occurred
-	    finished = FALSE;
-#  endif
-
-#  ifdef FEAT_WAYLAND
-	if (wayland_fd != -1)
-	    wayland_select_check(ret > 0 && FD_ISSET(wayland_fd, &rfds));
-#  endif
-
-#  ifdef FEAT_XCLIPBOARD
-	if (ret > 0 && xterm_Shell != (Widget)0
-		&& FD_ISSET(ConnectionNumber(xterm_dpy), &rfds))
-	{
-	    xterm_update();	      // Maybe we should hand out clipboard
-	    // continue looping when we only got the X event and the input
-	    // buffer is empty
-	    if (--ret == 0 && !input_available())
-	    {
-		// Try again
-		finished = FALSE;
-	    }
-	}
-#  endif
-#  ifdef FEAT_MOUSE_GPM
-	if (ret > 0 && check_for_gpm != NULL && gpm_flag && gpm_fd >= 0)
-	{
-	    if (FD_ISSET(gpm_fd, &efds))
-		gpm_close();
-	    else if (FD_ISSET(gpm_fd, &rfds))
-		*check_for_gpm = 1;
-	}
-#  endif
-#  ifdef USE_XSMP
-	if (ret > 0 && xsmp_icefd != -1)
-	{
-	    if (FD_ISSET(xsmp_icefd, &efds))
-	    {
-		if (p_verbose > 0)
-		    verb_msg(_("XSMP lost ICE connection"));
-		xsmp_close();
-		if (--ret == 0)
-		    finished = FALSE;   // keep going if event was only one
-	    }
-	    else if (FD_ISSET(xsmp_icefd, &rfds))
-	    {
-		busy = TRUE;
-		xsmp_handle_requests();
-		busy = FALSE;
-		if (--ret == 0)
-		    finished = FALSE;   // keep going if event was only one
-	    }
-	}
-#  endif
-#  ifdef FEAT_JOB_CHANNEL
-	// also call when ret == 0, we may be polling a keep-open channel
-	if (ret >= 0)
-	    (void)channel_select_check(ret, &rfds, &wfds);
-#  endif
-
-# endif // HAVE_SELECT
-
-# ifdef MAY_LOOP
-	if (finished || msec == 0)
-	    break;
-
-#  if defined(FEAT_CLIENTSERVER) && defined(FEAT_X11)
-	if (clientserver_method == CLIENTSERVER_METHOD_X11 && server_waiting())
-	    break;
-#  endif
-
-	// We're going to loop around again, find out for how long
-	if (msec > 0)
-	{
-#  ifdef ELAPSED_FUNC
-	    // Compute remaining wait time.
-	    msec = start_msec - ELAPSED_FUNC(start_tv);
-#  else
-	    // Guess we got interrupted halfway.
-	    msec = msec / 2;
-#  endif
-	    if (msec <= 0)
-		break;	// waited long enough
-	}
-# endif
-    }
-
-    return result;
+    vim_loop_unix_provider_init(&state, vim_loop_monotonic_clock(), fd);
+    state.wakeup = vim_loop_unix_default_wakeup();
+    vim_loop_init(&loop, state.clock, &state.provider);
+    request.deadline = vim_deadline_from_timeout(state.clock, msec);
+    (void)vim_loop_wait(&loop, &request, &result);
+    if (interrupted != NULL)
+	*interrupted = (result.reasons & VIM_LOOP_WAIT_INTERRUPTED)
+			? TRUE : FALSE;
+    return result.input_ready;
 }
 
 /*

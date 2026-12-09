@@ -3569,6 +3569,7 @@ win_free_mem(
     tabpage_T	*win_tp = tp == NULL ? curtab : tp;
 
     // Remove the window and its frame from the tree of frames.
+    mouse_win_closed(win);
     frp = win->w_frame;
     wp = winframe_remove(win, dirp, tp, NULL);
     vim_free(frp);
