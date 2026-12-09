@@ -1453,21 +1453,11 @@ overlay_dialog_get_child_pos_cb(
 	gpointer      user_data)
 {
     OverlayDialog *dlg = (OverlayDialog *)user_data;
-    GtkAllocation area;
-    GtkRequisition natural;
 
     if (widget != dlg->root)
 	return false;
 
-    gtk_widget_get_allocation(gui.drawarea, &area);
-    gtk_widget_get_preferred_size(widget, NULL, &natural);
-
-    allocation->width = natural.width < area.width
-	? natural.width : area.width;
-    allocation->height = natural.height < area.height
-	? natural.height : area.height;
-    allocation->x = area.x + (area.width - allocation->width) / 2;
-    allocation->y = area.y + (area.height - allocation->height) / 2;
+    gtk_widget_get_allocation(gui.drawarea, allocation);
 
     return true;
 }
@@ -1769,6 +1759,10 @@ overlay_dialog_create(
     dlg->frame = gtk_frame_new(NULL);
     gtk_style_context_add_class(gtk_widget_get_style_context(dlg->frame),
 	    "vim-overlay");
+    // Keep the frame compact while the event box covers the editor.
+    gtk_widget_set_halign(dlg->frame, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(dlg->frame, GTK_ALIGN_CENTER);
+
     eventbox = gtk_event_box_new();
     gtk_event_box_set_visible_window(GTK_EVENT_BOX(eventbox), false);
     gtk_container_add(GTK_CONTAINER(eventbox), dlg->frame);
@@ -1888,14 +1882,18 @@ overlay_dialog_run(OverlayDialog *dlg)
     // Editor may still have a hidden cursor.
     gui_mch_mousehide(false);
     gtk_window_set_mnemonics_visible(GTK_WINDOW(gui.mainwin), true);
-    gtk_widget_show_all(dlg->root);
-    gtk_grab_add(dlg->root);
     gui.dialog_active = true;
     overlay_dialog_state.modal = dlg->frame;
 
     position_handler = g_signal_connect(gui.dialog_overlay,
 	    "get-child-position",
 	    G_CALLBACK(overlay_dialog_get_child_pos_cb), dlg);
+
+    gtk_overlay_add_overlay(GTK_OVERLAY(gui.dialog_overlay), dlg->root);
+    gtk_overlay_set_overlay_pass_through(
+	    GTK_OVERLAY(gui.dialog_overlay), dlg->root, false);
+    gtk_widget_show_all(dlg->root);
+    gtk_grab_add(dlg->root);
 
     if (dlg->textentry != NULL)
 	overlay_dialog_focus_textentry(dlg);
@@ -2254,10 +2252,6 @@ gui_mch_dialog(int	type,	    // type of dialog
 
 	overlay_dialog_create(type, title, message, textfield,
 		&overlay_dialog);
-
-	gtk_overlay_add_overlay(GTK_OVERLAY(gui.dialog_overlay), overlay_dialog.root);
-	gtk_overlay_set_overlay_pass_through(
-		GTK_OVERLAY(gui.dialog_overlay), overlay_dialog.root, false);
 
 	overlay_dialog_add_buttons(&overlay_dialog, buttons, def_but);
 	response = overlay_dialog_run(&overlay_dialog);
