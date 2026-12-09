@@ -2280,6 +2280,9 @@ typedef int sock_T;
 #define VV_CLIPPROVIDERS 117
 #define VV_IMAGEBACKEND 118
 #define VV_LEN		119	// number of v: vars
+#define VV_LEN		118	// number of v: vars
+#define VV_SYNTIMEOUT 0
+#define VV_LEN		119	// number of v: vars
 
 // used for v_number in VAR_BOOL and VAR_SPECIAL
 #define VVAL_FALSE	0L	// VAR_BOOL
