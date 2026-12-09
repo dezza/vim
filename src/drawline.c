@@ -1356,13 +1356,9 @@ win_line(
 	    did_emsg = FALSE;
 	    syntax_start(wp, lnum);
 	    if (did_emsg)
-	    {
 		wp->w_s->b_syn_error = TRUE;
-		set_vim_var_nr(VV_SYNTIMEOUT, 1);
-	    }
 	    else
 	    {
-		set_vim_var_nr(VV_SYNTIMEOUT, 0);
 		did_emsg = save_did_emsg;
 # ifdef SYN_TIME_LIMIT
 		if (!wp->w_s->b_syn_slow)

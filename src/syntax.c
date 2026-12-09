@@ -3186,6 +3186,9 @@ syn_regexec(
     if (timed_out && redrawtime_limit_set && !syn_win->w_s->b_syn_slow)
     {
 	syn_win->w_s->b_syn_slow = TRUE;
+# ifdef FEAT_EVAL
+	set_vim_var_nr(VV_SYNTIMEOUT, 1);
+# endif
 	msg(_("'redrawtime' exceeded, syntax highlighting disabled"));
     }
 #endif
@@ -3490,6 +3493,10 @@ syntax_clear(synblock_T *block)
 
     block->b_syn_error = FALSE;	    // clear previous error
 #ifdef FEAT_RELTIME
+# ifdef FEAT_EVAL
+    if (block->b_syn_slow)
+	set_vim_var_nr(VV_SYNTIMEOUT, 0);
+# endif
     block->b_syn_slow = FALSE;	    // clear previous timeout
 #endif
     block->b_syn_ic = FALSE;	    // Use case, by default
