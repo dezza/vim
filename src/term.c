@@ -1649,6 +1649,16 @@ term_osc52_mode(void)
     return 0;
 }
 
+    static bool
+term_osc52_is_terminal(void)
+{
+#ifdef FEAT_GUI
+    return !gui.in_use;
+#else
+    return TRUE;
+#endif
+}
+
     bool
 term_osc52_is_enabled(void)
 {
@@ -1661,17 +1671,18 @@ term_osc52_is_enabled(void)
 	    p_osc52read = TRUE;
 	osc52_defaults_initialized = TRUE;
     }
-    return mode != 0;
+    return mode != 0 && term_osc52_is_terminal();
 }
 
     static bool
-term_osc52_read_is_enabled(void)
+term_osc52_is_available(void)
 {
 #ifdef HAVE_CLIPMETHOD
-    return clipmethod == CLIPMETHOD_OSC52 || term_osc52_is_enabled();
-#else
-    return term_osc52_is_enabled();
+    // Explicit backend selection does not require the environment opt-in.
+    if (clipmethod == CLIPMETHOD_OSC52)
+	return term_osc52_is_terminal();
 #endif
+    return term_osc52_is_enabled();
 }
 
     static void
@@ -1708,15 +1719,8 @@ term_osc52_send(const char *selection, const char_u *payload, size_t len)
     char_u	*b64;
     char	*msg;
 
-#ifdef HAVE_CLIPMETHOD
-    // Explicitly selecting the native backend opts into writes without
-    // requiring the environment variable used for automatic detection.
-    if (clipmethod != CLIPMETHOD_OSC52 && !term_osc52_is_enabled())
+    if (!term_osc52_is_available())
 	return;
-#else
-    if (!term_osc52_is_enabled())
-	return;
-#endif
 
     b64 = base64_encode_bytes(payload, len);
     if (b64 == NULL)
@@ -1753,11 +1757,12 @@ term_osc52_request(int regname)
 
     if (!p_osc52read)
     {
-	emsg(_(e_osc52_clipboard_reading_is_disabled_by_osc52read));
+	if (term_osc52_is_terminal())
+	    emsg(_(e_osc52_clipboard_reading_is_disabled_by_osc52read));
 	return FAIL;
     }
 
-    if (!term_osc52_read_is_enabled() || !can_get_termresponse())
+    if (!term_osc52_is_available() || !can_get_termresponse())
 	return FAIL;
 
     // A reentrant read must not take ownership of an outstanding response.
@@ -6671,7 +6676,7 @@ handle_osc(char_u *tp, int len, char_u *key_name, int *slen)
 
 	    char_u savebg = *p_bg;
 #ifdef FEAT_CLIPBOARD_OSC52
-	    if (p_osc52read && term_osc52_read_is_enabled()
+	    if (p_osc52read && term_osc52_is_available()
 		    && STRNCMP(osc_state.buf.ga_data, "\033]52;", 5) == 0)
 	    {
 		char_u *target = osc_state.buf.ga_data + 5;
