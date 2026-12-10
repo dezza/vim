@@ -185,12 +185,11 @@ clip_update_selection(Clipboard_T *clip)
     static int
 clip_gen_own_selection(Clipboard_T *cbd)
 {
-#if defined(FEAT_XCLIPBOARD) || defined(FEAT_WAYLAND_CLIPBOARD)
-# ifdef FEAT_GUI
+#ifdef FEAT_GUI
     if (gui.in_use)
 	return clip_mch_own_selection(cbd);
-    else
-# endif
+#endif
+#if defined(FEAT_XCLIPBOARD) || defined(FEAT_WAYLAND_CLIPBOARD)
     {
 	if (clipmethod == CLIPMETHOD_WAYLAND)
 	{
@@ -254,12 +253,14 @@ clip_own_selection(Clipboard_T *cbd)
     static void
 clip_gen_lose_selection(Clipboard_T *cbd)
 {
-#if defined(FEAT_XCLIPBOARD) || defined(FEAT_WAYLAND_CLIPBOARD)
-# ifdef FEAT_GUI
+#ifdef FEAT_GUI
     if (gui.in_use)
+    {
 	clip_mch_lose_selection(cbd);
-    else
-# endif
+	return;
+    }
+#endif
+#if defined(FEAT_XCLIPBOARD) || defined(FEAT_WAYLAND_CLIPBOARD)
     {
 	if (clipmethod == CLIPMETHOD_WAYLAND)
 	{
@@ -1311,6 +1312,13 @@ clip_gen_set_selection(Clipboard_T *cbd)
 	    return;
 	}
     }
+#ifdef FEAT_GUI
+    if (gui.in_use)
+    {
+	clip_mch_set_selection(cbd);
+	return;
+    }
+#endif
 #ifdef FEAT_CLIPBOARD_OSC52
     if (clipmethod == CLIPMETHOD_OSC52)
     {
@@ -1323,11 +1331,6 @@ clip_gen_set_selection(Clipboard_T *cbd)
     }
 #endif
 # if defined(FEAT_XCLIPBOARD) || defined(FEAT_WAYLAND_CLIPBOARD)
-#  ifdef FEAT_GUI
-    if (gui.in_use)
-	clip_mch_set_selection(cbd);
-    else
-#  endif
     {
 	if (clipmethod == CLIPMETHOD_WAYLAND)
 	{
@@ -1352,12 +1355,14 @@ clip_gen_set_selection(Clipboard_T *cbd)
     static void
 clip_gen_request_selection(Clipboard_T *cbd)
 {
-# if defined(FEAT_XCLIPBOARD) || defined(FEAT_WAYLAND_CLIPBOARD)
-#  ifdef FEAT_GUI
+# ifdef FEAT_GUI
     if (gui.in_use)
+    {
 	clip_mch_request_selection(cbd);
-    else
-#  endif
+	return;
+    }
+# endif
+# if defined(FEAT_XCLIPBOARD) || defined(FEAT_WAYLAND_CLIPBOARD)
     {
 	if (clipmethod == CLIPMETHOD_WAYLAND)
 	{
@@ -2117,7 +2122,11 @@ clip_get_selection(Clipboard_T *cbd)
 
 #ifdef FEAT_CLIPBOARD_OSC52
     // OSC52 clipboard inserts straight to '*' or '+' via term response.
-    if (clipmethod == CLIPMETHOD_OSC52 && !is_clipboard_needs_update())
+    if (clipmethod == CLIPMETHOD_OSC52 && !is_clipboard_needs_update()
+# ifdef FEAT_GUI
+	    && !gui.in_use
+# endif
+	    )
     {
         return term_osc52_request(cbd == &clip_plus ? '+' : '*');
     }
@@ -3064,7 +3073,12 @@ get_clipmethod(char_u *str)
 #if defined(FEAT_CLIPBOARD_OSC52) && defined(FEAT_CLIPBOARD)
 	// Native OSC52 is preferred over a provider named "osc52".
 	else if (STRCMP(buf, "osc52") == 0)
-	    method = CLIPMETHOD_OSC52;
+	{
+# ifdef FEAT_GUI
+	    if (!gui.in_use)
+# endif
+		method = CLIPMETHOD_OSC52;
+	}
 #endif
 	else
 	{
