@@ -2438,7 +2438,7 @@ AC_ARG_WITH(wayland,
 dnl OSC 52 clipboard support.
 AC_MSG_CHECKING(--enable-osc52 argument)
 AC_ARG_ENABLE(osc52,
- [  --enable-osc52[=OPTS]     OSC 52 Clipboard [default=yes] [OPTS=no/yes/only]], , enable_osc52="no")
+ [  --enable-osc52[=OPTS]     OSC 52 Clipboard [default=yes] [OPTS=no/yes/only]], , enable_osc52="yes")
 case "$enable_osc52" in
   no|yes|only) ;;
   *) AC_MSG_ERROR([--enable-osc52 accepts: no, yes or only]);;
@@ -2446,9 +2446,11 @@ esac
 AC_MSG_RESULT($enable_osc52)
 
 if test "$enable_osc52" = only; then
-  with_wayland=no
-  with_x=no
-  with_x_arg=no
+  with_wayland=no # serves clipboard ONLY.
+
+  if test "$enable_gui" = no && test -z "$with_x_arg"; then
+	  with_x=no # GTK4 disables X11 separately.
+  fi
 fi
 
 if test "$with_wayland" = yes; then
