@@ -269,6 +269,8 @@ static colnr_T	current_col = 0;	// column of current state
 static int	current_state_stored = 0; // TRUE if stored current state
 					  // after setting current_finished
 static int	current_finished = 0;	// current line has been finished
+static bool	syn_timed_out;		// incomplete match in the current parse
+static varnumber_T syn_changedtick;	// buffer version of current_state
 static garray_T current_state		// current stack of state_items
 		= {0, 0, 0, 0, NULL};
 static short	*current_next_list = NULL; // when non-zero, nextgroup list
@@ -348,6 +350,20 @@ static void syn_combine_list(short **clstr1, short **clstr2, int list_op);
 static void idl_cache_clear(synblock_T *block);
 
 /*
+ * An aborted regexp can leave a partly updated stack.  Discard it only after
+ * the matcher has released its pointers into the stack, but before comparing
+ * or saving the state for another line.
+ */
+    static bool
+syn_interrupted(void)
+{
+    if (!got_int && !syn_timed_out)
+	return false;
+    invalidate_current_state();
+    return true;
+}
+
+/*
  * Start the syntax recognition for a line.  This function is normally called
  * from the screen updating, once for each displayed line.
  * The buffer is remembered in syn_buf, because get_syntax_attr() doesn't get
@@ -364,7 +380,6 @@ syntax_start(win_T *wp, linenr_T lnum)
     linenr_T	parsed_lnum;
     linenr_T	first_stored;
     int		dist;
-    static varnumber_T changedtick = 0;	// remember the last change ID
 
 #ifdef FEAT_CONCEAL
     current_sub_char = NUL;
@@ -377,14 +392,17 @@ syntax_start(win_T *wp, linenr_T lnum)
      */
     if (syn_block != wp->w_s
 	    || syn_buf != wp->w_buffer
-	    || changedtick != CHANGEDTICK(syn_buf))
+	    || syn_changedtick != CHANGEDTICK(syn_buf))
     {
 	invalidate_current_state();
 	syn_buf = wp->w_buffer;
 	syn_block = wp->w_s;
     }
-    changedtick = CHANGEDTICK(syn_buf);
+    syn_changedtick = CHANGEDTICK(syn_buf);
     syn_win = wp;
+    syn_timed_out = false;
+    if (syn_buf->b_syn_pending)
+	syn_stack_apply_changes(syn_buf);
 
     /*
      * Allocate syntax stack when needed.
@@ -402,6 +420,8 @@ syntax_start(win_T *wp, linenr_T lnum)
 	    && current_lnum < syn_buf->b_ml.ml_line_count)
     {
 	(void)syn_finish_line(FALSE);
+	if (syn_interrupted())
+	    return;
 	if (!current_state_stored)
 	{
 	    ++current_lnum;
@@ -448,6 +468,8 @@ syntax_start(win_T *wp, linenr_T lnum)
     if (INVALID_STATE(&current_state))
     {
 	syn_sync(wp, lnum, last_valid);
+	if (syn_interrupted())
+	    return;
 	if (current_lnum == 1)
 	    // First line is always valid, no matter "minlines".
 	    first_stored = 1;
@@ -471,6 +493,8 @@ syntax_start(win_T *wp, linenr_T lnum)
     {
 	syn_start_line();
 	(void)syn_finish_line(FALSE);
+	if (syn_interrupted())
+	    return;
 	++current_lnum;
 
 	// If we parsed at least "minlines" lines or started at a valid
@@ -516,17 +540,14 @@ syntax_start(win_T *wp, linenr_T lnum)
 		prev = store_current_state();
 	}
 
-	// This can take a long time: break when CTRL-C pressed.  The current
-	// state will be wrong then.
+	// Never move an interrupted parse forward to the requested line.
 	line_breakcheck();
-	if (got_int)
-	{
-	    current_lnum = lnum;
-	    break;
-	}
+	if (syn_interrupted())
+	    return;
     }
 
     syn_start_line();
+    (void)syn_interrupted();
 }
 
 /*
@@ -566,6 +587,24 @@ clear_current_state(void)
     for (i = 0; i < current_state.ga_len; i++)
 	unref_extmatch(sip[i].si_extmatch);
     ga_clear(&current_state);
+}
+
+/*
+ * Seed an empty stack with the region specified by a sync point.  As with
+ * a restored region, its options matter even though we skipped its start.
+ */
+    static void
+syn_sync_region(int idx)
+{
+    synpat_T	*spp = &SYN_ITEMS(syn_block)[idx];
+
+    if (push_current_state(idx) == FAIL)
+	return;
+    CUR_STATE(0).si_flags = spp->sp_flags;
+    CUR_STATE(0).si_next_list = spp->sp_next_list;
+    if (spp->sp_flags & HL_KEEPEND)
+	keepend_level = 0;
+    update_si_attr(0);
 }
 
 /*
@@ -675,8 +714,7 @@ syn_sync(
 			&& SYN_ITEMS(syn_block)[idx].sp_type == SPTYPE_START)
 		{
 		    validate_current_state();
-		    if (push_current_state(idx) == OK)
-			update_si_attr(current_state.ga_len - 1);
+		    syn_sync_region(idx);
 		    break;
 		}
 	}
@@ -706,12 +744,8 @@ syn_sync(
 	{
 	    // This can take a long time: break when CTRL-C pressed.
 	    line_breakcheck();
-	    if (got_int)
-	    {
-		invalidate_current_state();
-		current_lnum = start_lnum;
-		break;
-	    }
+	    if (got_int || syn_timed_out)
+		return;
 
 	    // Check if we have run into a valid saved state stack now.
 	    if (last_valid != NULL && lnum == last_valid->sst_lnum)
@@ -737,6 +771,8 @@ syn_sync(
 		for (;;)
 		{
 		    had_sync_point = syn_finish_line(TRUE);
+		    if (got_int || syn_timed_out)
+			return;
 		    /*
 		     * When a sync point has been found, remember where, and
 		     * continue to look for another one, further on in the line.
@@ -805,10 +841,14 @@ syn_sync(
 		 * state stack.  If there was no item specified, make the
 		 * state stack empty.
 		 */
-		clear_current_state();
-		if (found_match_idx >= 0
-			&& push_current_state(found_match_idx) == OK)
-		    update_si_attr(current_state.ga_len - 1);
+		invalidate_current_state();
+		validate_current_state();
+		// The sync scan has its own pending matches and may have
+		// finished the line.  Start a fresh scan for normal patterns.
+		if (found_flags & HL_SYNC_HERE)
+		    syn_start_line();
+		if (found_match_idx >= 0)
+		    syn_sync_region(found_match_idx);
 
 		/*
 		 * When using "grouphere", continue from the sync point
@@ -1004,9 +1044,8 @@ syn_update_ends(int startofline)
  * There is also a list for free entries.  This construction is used to avoid
  * having to allocate and free memory blocks too often.
  *
- * When making changes to the buffer, this is logged in b_mod_*.  When calling
- * update_screen() to update the display, it will call
- * syn_stack_apply_changes() for each displayed buffer to adjust the cached
+ * Changes to the buffer are logged in b_mod_*.  The first syntax query or
+ * screen update calls syn_stack_apply_changes() to adjust the cached
  * entries.  The entries which are inside the changed area are removed,
  * because they must be recomputed.  Entries below the changed have their line
  * number adjusted for deleted/inserted lines, and have their sst_change_lnum
@@ -1052,6 +1091,8 @@ syn_stack_free_all(synblock_T *block)
     win_T	*wp;
 #endif
 
+    if (syn_block == block)
+	invalidate_current_state();
     syn_stack_free_block(block);
 
 #ifdef FEAT_FOLDING
@@ -1146,23 +1187,25 @@ syn_stack_alloc(void)
 }
 
 /*
- * Check for changes in a buffer to affect stored syntax states.  Uses the
- * b_mod_* fields.
- * Called from update_screen(), before screen is being updated, once for each
- * displayed buffer.
+ * Adjust stored states before the first syntax query after a change.  The
+ * changed area covers all edits since redraw, but only shift entries for
+ * lines inserted or deleted since the last adjustment.
  */
     void
 syn_stack_apply_changes(buf_T *buf)
 {
     win_T	*wp;
+    tabpage_T	*tp;
 
     syn_stack_apply_changes_block(&buf->b_s, buf);
 
-    FOR_ALL_WINDOWS(wp)
+    FOR_ALL_TAB_WINDOWS(tp, wp)
     {
 	if ((wp->w_buffer == buf) && (wp->w_s != &buf->b_s))
 	    syn_stack_apply_changes_block(wp->w_s, buf);
     }
+    buf->b_syn_pending = false;
+    buf->b_syn_xlines = 0;
 }
 
     static void
@@ -1176,7 +1219,7 @@ syn_stack_apply_changes_block(synblock_T *block, buf_T *buf)
     {
 	if (p->sst_lnum + block->b_syn_sync_linebreaks > buf->b_mod_top)
 	{
-	    n = p->sst_lnum + buf->b_mod_xlines;
+	    n = p->sst_lnum + buf->b_syn_xlines;
 	    if (n <= buf->b_mod_bot)
 	    {
 		// this state is inside the changed area, remove it
@@ -1194,8 +1237,8 @@ syn_stack_apply_changes_block(synblock_T *block, buf_T *buf)
 	    // again.
 	    if (p->sst_change_lnum != 0 && p->sst_change_lnum > buf->b_mod_top)
 	    {
-		if (p->sst_change_lnum + buf->b_mod_xlines > buf->b_mod_top)
-		    p->sst_change_lnum += buf->b_mod_xlines;
+		if (p->sst_change_lnum + buf->b_syn_xlines > buf->b_mod_top)
+		    p->sst_change_lnum += buf->b_syn_xlines;
 		else
 		    p->sst_change_lnum = buf->b_mod_top;
 	    }
@@ -1262,7 +1305,7 @@ syn_stack_cleanup(void)
     prev = syn_block->b_sst_first;
     for (p = prev->sst_next; p != NULL; prev = p, p = p->sst_next)
     {
-	if (p->sst_tick == tick && prev->sst_lnum + dist > p->sst_lnum)
+	    if (p->sst_tick == tick && prev->sst_lnum + dist > p->sst_lnum)
 	{
 	    // Move this entry from used list to free list
 	    prev->sst_next = p->sst_next;
@@ -1275,12 +1318,24 @@ syn_stack_cleanup(void)
 }
 
 /*
+ * Matching a newer entry above "lnum" does not validate this stale entry.
+ */
+    static void
+syn_stack_require_line(synstate_T *sp, linenr_T lnum)
+{
+    if (sp != NULL && sp->sst_change_lnum != 0 && sp->sst_change_lnum < lnum)
+	sp->sst_change_lnum = lnum;
+}
+
+/*
  * Free the allocated memory for a syn_state item.
  * Move the entry into the free list.
  */
     static void
 syn_stack_free_entry(synblock_T *block, synstate_T *p)
 {
+    // Don't lose a dependency when evicting the first stale entry.
+    syn_stack_require_line(p->sst_next, p->sst_change_lnum);
     if (block->b_sst_search == p)
 	block->b_sst_search = NULL;
     clear_syn_state(p);
@@ -1324,6 +1379,28 @@ syn_stack_find_entry(linenr_T lnum)
 }
 
 /*
+ * A saved stack has no positions.  If a match continues into "lnum", we
+ * can neither save the stack nor consider it equal to a saved one.
+ */
+    static bool
+syn_state_storable(linenr_T lnum)
+{
+    int		i;
+    stateitem_T	*cur_si;
+
+    for (i = current_state.ga_len - 1; i >= 0; --i)
+    {
+	cur_si = &CUR_STATE(i);
+	if (cur_si->si_h_startpos.lnum >= lnum
+		|| cur_si->si_m_endpos.lnum >= lnum
+		|| cur_si->si_h_endpos.lnum >= lnum
+		|| (cur_si->si_end_idx && cur_si->si_eoe_pos.lnum >= lnum))
+	    return false;
+    }
+    return true;
+}
+
+/*
  * Try saving the current state in b_sst_array[].
  * The current state must be valid for the start of the current_lnum line!
  */
@@ -1333,26 +1410,11 @@ store_current_state(void)
     int		i;
     synstate_T	*p;
     bufstate_T	*bp;
-    stateitem_T	*cur_si;
     synstate_T	*sp = syn_stack_find_entry(current_lnum);
 
-    /*
-     * If the current state contains a start or end pattern that continues
-     * from the previous line, we can't use it.  Don't store it then.
-     */
-    for (i = current_state.ga_len - 1; i >= 0; --i)
+    if (!syn_state_storable(current_lnum))
     {
-	cur_si = &CUR_STATE(i);
-	if (cur_si->si_h_startpos.lnum >= current_lnum
-		|| cur_si->si_m_endpos.lnum >= current_lnum
-		|| cur_si->si_h_endpos.lnum >= current_lnum
-		|| (cur_si->si_end_idx
-		    && cur_si->si_eoe_pos.lnum >= current_lnum))
-	    break;
-    }
-    if (i >= 0)
-    {
-	if (sp != NULL)
+	if (sp != NULL && sp->sst_lnum == current_lnum)
 	{
 	    // find "sp" in the list and remove it
 	    if (syn_block->b_sst_first == sp)
@@ -1368,8 +1430,8 @@ store_current_state(void)
 		    p->sst_next = sp->sst_next;
 	    }
 	    syn_stack_free_entry(syn_block, sp);
-	    sp = NULL;
 	}
+	sp = NULL;
     }
     else if (sp == NULL || sp->sst_lnum != current_lnum)
     {
@@ -1444,6 +1506,12 @@ store_current_state(void)
 	sp->sst_next_list = current_next_list;
 	sp->sst_tick = display_tick;
 	sp->sst_change_lnum = 0;
+
+	// A later parse may agree with this new entry without having
+	// reached the old state yet.  It must still check the stale suffix.
+	syn_stack_require_line(sp->sst_next, current_lnum + 1);
+	if (syn_buf->b_mod_set && syn_buf->b_syn_redraw < current_lnum)
+	    syn_buf->b_syn_redraw = current_lnum;
     }
     current_state_stored = TRUE;
     return sp;
@@ -1506,9 +1574,10 @@ syn_stack_equal(synstate_T *sp)
     bufstate_T	*bp;
     reg_extmatch_T	*six, *bsx;
 
-    // First a quick check if the stacks have the same size end nextlist.
+    // First check the stack size and pending nextgroup.
     if (sp->sst_stacksize != current_state.ga_len
-	    || sp->sst_next_list != current_next_list)
+	    || sp->sst_next_list != current_next_list
+	    || !syn_state_storable(sp->sst_lnum))
 	return FALSE;
 
     // Need to compare all states on both stacks.
@@ -1536,14 +1605,10 @@ syn_stack_equal(synstate_T *sp)
 	    // Check each referenced match string. They must all be equal.
 	    if (bsx->matches[j] != six->matches[j])
 	    {
-		// If the pointer is different it can still be the same text.
-		// Compare the strings, ignore case when the start item has the
-		// sp_ic flag set.
-		if (bsx->matches[j] == NULL || six->matches[j] == NULL)
-		    break;
-		if ((SYN_ITEMS(syn_block)[CUR_STATE(i).si_idx]).sp_ic
-			? MB_STRICMP(bsx->matches[j], six->matches[j]) != 0
-			: STRCMP(bsx->matches[j], six->matches[j]) != 0)
+		// An end or skip pattern can use \C even if the start
+		// pattern ignores case.
+		if (bsx->matches[j] == NULL || six->matches[j] == NULL
+			|| STRCMP(bsx->matches[j], six->matches[j]) != 0)
 		    break;
 	    }
 	}
@@ -1574,8 +1639,7 @@ syntax_end_parsing(win_T *wp, linenr_T lnum)
     if (sp != NULL && sp->sst_lnum < lnum)
 	sp = sp->sst_next;
 
-    if (sp != NULL && sp->sst_change_lnum != 0)
-	sp->sst_change_lnum = lnum;
+    syn_stack_require_line(sp, lnum);
 }
 
 /*
@@ -1626,12 +1690,11 @@ syntax_check_changed(linenr_T lnum)
 	     * drawn)
 	     */
 	    (void)syn_finish_line(FALSE);
+	    if (syn_interrupted())
+		return TRUE;
 
-	    /*
-	     * Compare the current state with the previously saved state of
-	     * the line.
-	     */
-	    if (syn_stack_equal(sp))
+	    // A query before redraw may have replaced the old display state.
+	    if (lnum > syn_buf->b_syn_redraw && syn_stack_equal(sp))
 		retval = FALSE;
 
 	    /*
@@ -1658,7 +1721,7 @@ syn_finish_line(
     stateitem_T	*cur_si;
     colnr_T	prev_current_col;
 
-    while (!current_finished)
+    while (!current_finished && !got_int && !syn_timed_out)
     {
 	(void)syn_current_attr(syncing, FALSE, NULL, FALSE);
 	/*
@@ -1713,40 +1776,33 @@ get_syntax_attr(
 		    ? (syn_block->b_spell_cluster_id == 0)
 		    : (syn_block->b_syn_spell == SYNSPL_TOP);
 
-    // check for out of memory situation
-    if (syn_block->b_sst_array == NULL)
-	return 0;
+    // Don't revive a parse aborted in syntax_start() or an earlier column.
+    if (INVALID_STATE(&current_state) || syn_block->b_sst_array == NULL
+	    || (syn_buf->b_p_smc > 0 && col >= (colnr_T)syn_buf->b_p_smc))
+	goto no_attr;
 
-    // After 'synmaxcol' the attribute is always zero.
-    if (syn_buf->b_p_smc > 0 && col >= (colnr_T)syn_buf->b_p_smc)
-    {
-	clear_current_state();
-#ifdef FEAT_EVAL
-	current_id = 0;
-	current_trans_id = 0;
-#endif
-#ifdef FEAT_CONCEAL
-	current_flags = 0;
-	current_seqnr = 0;
-#endif
-	return 0;
-    }
-
-    // Make sure current_state is valid
-    if (INVALID_STATE(&current_state))
-	validate_current_state();
-
-    /*
-     * Skip from the current column to "col", get the attributes for "col".
-     */
+    // Skip to "col" and get the attributes for that column.
     while (current_col <= col)
     {
 	attr = syn_current_attr(FALSE, TRUE, can_spell,
 				     current_col == col ? keep_state : FALSE);
+	if (syn_interrupted())
+	    goto no_attr;
 	++current_col;
     }
-
     return attr;
+
+no_attr:
+    clear_current_state();
+#ifdef FEAT_EVAL
+    current_id = 0;
+    current_trans_id = 0;
+#endif
+#ifdef FEAT_CONCEAL
+    current_flags = 0;
+    current_seqnr = 0;
+#endif
+    return 0;
 }
 
 /*
@@ -2328,6 +2384,12 @@ syn_current_attr(
 	    && line[current_col + 1] == NUL
 	    && !(current_next_flags & (HL_SKIPNL | HL_SKIPEMPTY)))
 	current_next_list = NULL;
+
+    // A non-displaying parse must also visit the NUL when a match starts
+    // there.  Otherwise syn_finish_line() loses it at the last character.
+    if (current_finished && !syncing && next_match_idx >= 0
+				    && next_match_col == (int)current_col + 1)
+	current_finished = FALSE;
 
     if (zero_width_next_ga.ga_len > 0)
 	ga_clear(&zero_width_next_ga);
@@ -3182,6 +3244,9 @@ syn_regexec(
 	profile_start(&pt);
 #endif
 
+    if (got_int || syn_timed_out)
+	return FALSE;
+
     if (rmp->regprog == NULL)
 	// This can happen if a previous call to vim_regexec_multi() tried to
 	// use the NFA engine, which resulted in NFA_TOO_EXPENSIVE, and
@@ -3190,6 +3255,8 @@ syn_regexec(
 
     rmp->rmm_maxcol = syn_buf->b_p_smc;
     r = vim_regexec_multi(rmp, syn_win, syn_buf, lnum, col, &timed_out);
+    if (timed_out)
+	syn_timed_out = true;
 
 #ifdef FEAT_PROFILE
     if (syn_time_on)
@@ -3557,7 +3624,6 @@ syntax_clear(synblock_T *block)
 
     // free the stored states
     syn_stack_free_all(block);
-    invalidate_current_state();
 
     // Reset the counter for ":syn include"
     running_syn_inc_tag = 0;
@@ -6755,6 +6821,9 @@ syn_get_id(
     // line of the same window with the same buffer, need to restart parsing.
     if (wp != syn_win
 	    || wp->w_buffer != syn_buf
+	    || wp->w_s != syn_block
+	    || INVALID_STATE(&current_state)
+	    || syn_changedtick != CHANGEDTICK(syn_buf)
 	    || lnum != current_lnum
 	    || col < current_col)
 	syntax_start(wp, lnum);
@@ -6847,6 +6916,8 @@ syn_get_foldlevel(win_T *wp, long lnum)
 	    )
     {
 	syntax_start(wp, lnum);
+	if (INVALID_STATE(&current_state))
+	    return 0;
 
 	// Start with the fold level at the start of the line.
 	level = syn_cur_foldlevel();
@@ -6859,6 +6930,8 @@ syn_get_foldlevel(win_T *wp, long lnum)
 	    while (!current_finished)
 	    {
 		(void)syn_current_attr(FALSE, FALSE, NULL, FALSE);
+		if (syn_interrupted())
+		    return 0;
 		cur_level = syn_cur_foldlevel();
 		if (cur_level < low_level)
 		    low_level = cur_level;

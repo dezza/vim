@@ -3212,8 +3212,6 @@ typedef struct {
      *			start point for forward lookups, or NULL
      * b_sst_firstfree	pointer to first free entry in b_sst_array[] or NULL
      * b_sst_freecount	number of free entries in b_sst_array[]
-     * b_sst_check_lnum	entries after this lnum need to be checked for
-     *			validity (MAXLNUM means no check needed)
      */
     synstate_T	*b_sst_array;
     int		b_sst_len;
@@ -3221,7 +3219,6 @@ typedef struct {
     synstate_T	*b_sst_search;
     synstate_T	*b_sst_firstfree;
     int		b_sst_freecount;
-    linenr_T	b_sst_check_lnum;
     short_u	b_sst_lasttick;	// last display tick
 
     // Cache for in_id_list(); see idl_cache_T in syntax.c.
@@ -3325,6 +3322,11 @@ struct file_buffer
 				// change
     long	b_mod_xlines;	// number of extra buffer lines inserted;
 				// negative when lines were deleted
+#ifdef FEAT_SYN_HL
+    bool	b_syn_pending;	// changes not yet applied to syntax states
+    long	b_syn_xlines;	// line count delta since last syntax update
+    linenr_T	b_syn_redraw;	// last stack replaced since the last redraw
+#endif
 
     wininfo_T	*b_wininfo;	// list of last used info for each window
 
