@@ -944,7 +944,8 @@ heredoc_get(exarg_T *eap, char_u *cmd, int script_get, int vim9compile)
 	{
 	    if (compile_all_expr_in_str(str, evalstr, cctx) == FAIL)
 	    {
-		vim_free(theline);
+		if (!heredoc_in_string)
+		    vim_free(theline);
 		vim_free(text_indent);
 		list_free(l);
 		return FAIL;
@@ -1348,7 +1349,11 @@ ex_let_vars(
 		// list
 		while (item != NULL)
 		{
-		    list_append_tv(l, &item->li_tv);
+		    if (list_append_tv(l, &item->li_tv) == FAIL)
+		    {
+			list_free(l);
+			goto theend;
+		    }
 		    item = item->li_next;
 		}
 
@@ -4424,9 +4429,15 @@ set_var_const(
 	// A Vim9 script-local variable is also added to sn_all_vars and
 	// sn_var_vals. It may set "type" from "tv".
 	if (var_in_vim9script || var_in_autoload)
+	{
+	    // A loop variable gets other values later, without a type check,
+	    // don't use the type of the first value.
+	    if (type == NULL && (flags & ASSIGN_FOR_LOOP))
+		type = &t_any;
 	    update_vim9_script_var(TRUE, di,
 		    var_in_autoload ? name : di->di_key, flags,
 			  tv, &type, (flags & ASSIGN_NO_MEMBER_TYPE) == 0);
+	}
     }
 
     dest_tv = &di->di_tv;
@@ -5395,6 +5406,12 @@ set_callback(callback_T *dest, callback_T *src)
     {
 	dest->cb_name = vim_strsave(src->cb_name);
 	dest->cb_free_name = TRUE;
+	if (dest->cb_name == NULL)
+	{
+	    // out of memory: release the reference to the function
+	    func_unref(src->cb_name);
+	    dest->cb_free_name = FALSE;
+	}
     }
     *src = (callback_T){0};
 }

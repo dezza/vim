@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Vim\n"
 "Report-Msgid-Bugs-To: vim-dev@vim.org\n"
-"POT-Creation-Date: 2026-12-06 04:44+0100\n"
+"POT-Creation-Date: 2026-11-25 20:39+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -2391,13 +2391,6 @@ msgid "VIM: Can't open window!\n"
 msgstr ""
 
 msgid "Need Amigados version 2.04 or later\n"
-msgstr ""
-
-#, c-format
-msgid "Need %s version %ld\n"
-msgstr ""
-
-msgid "Cannot open NIL:\n"
 msgstr ""
 
 msgid "Cannot create "
@@ -7470,6 +7463,9 @@ msgstr[1] ""
 msgid "E1107: String, List, Dict or Blob required"
 msgstr ""
 
+msgid "E1108: Cannot flatten a List that contains itself"
+msgstr ""
+
 #, c-format
 msgid "E1109: List item %d is not a List"
 msgstr ""
@@ -7889,10 +7885,6 @@ msgid "E1226: List or Blob required for argument %d"
 msgstr ""
 
 #, c-format
-msgid "E1227: List or Dictionary required for argument %d"
-msgstr ""
-
-#, c-format
 msgid "E1228: List, Dictionary or Blob required for argument %d"
 msgstr ""
 
@@ -7976,10 +7968,6 @@ msgstr ""
 
 #, c-format
 msgid "E1251: List, Tuple, Dictionary, Blob or String required for argument %d"
-msgstr ""
-
-#, c-format
-msgid "E1252: String, List or Blob required for argument %d"
 msgstr ""
 
 #, c-format

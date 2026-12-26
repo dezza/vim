@@ -20,6 +20,7 @@ int vim_insert_caller_cmdchar(void);
 long vim_insert_caller_opcount(void);
 int vim_insert_caller_is_restart(void);
 int ins_need_undo_get(void);
+void ins_format_completion(int c);
 void ins_redraw(int ready);
 void edit_putchar(int c, int highlight);
 void set_insstart(linenr_T lnum, int col);

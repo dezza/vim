@@ -171,7 +171,7 @@ def Test_wrong_function_name()
     enddef
     Start()
   END
-  v9.CheckScriptFailure(lines, 'E117:')
+  v9.CheckScriptFailure(lines, 'E1192: Empty function name')
 enddef
 
 " Check that in a legacy script a :def accesses the correct script variables.
@@ -859,6 +859,20 @@ def Test_call_default_args()
       Func()
   END
   v9.CheckScriptSuccess(lines)
+enddef
+
+" A function with more arguments and local variables than fit in the initial
+" execution stack.  Only detected with ASan or valgrind.
+def Test_call_many_args_and_locals()
+  var args = range(500)->mapnew((_, i) => $'a{i} = {i}')->join(', ')
+  var lines = ['vim9script', $'def F({args}): number', '  return a0 + a499',
+        'enddef', 'assert_equal(499, F())', 'assert_equal(509, F(10))']
+  v9.CheckSourceSuccess(lines)
+
+  lines = ['vim9script', 'def F(): number']
+        + range(600)->mapnew((_, i) => $'  var x{i} = {i}')
+        + ['  return x0 + x599', 'enddef', 'assert_equal(599, F())']
+  v9.CheckSourceSuccess(lines)
 enddef
 
 def Test_using_vnone_default()
@@ -4028,6 +4042,15 @@ def Test_partial_null_function()
       assert_equal('func(...): unknown', typename(Ref))
   END
   v9.CheckDefAndScriptSuccess(lines)
+enddef
+
+" Calling a null partial in a :def function crashed.
+def Test_call_null_funcref_in_def()
+  v9.CheckDefExecFailure(['var F: func = null_partial', 'F()'], 'E1192: Empty function name', 2)
+  v9.CheckDefExecFailure(['var F: any = null_partial', 'F(1)'], 'E1192: Empty function name', 2)
+  v9.CheckDefExecFailure(['var L: list<func> = [null_partial]', 'L[0]()'], 'E1192: Empty function name', 2)
+  v9.CheckDefExecFailure(['var F: func = null_partial', '[1]->F()'], 'E1192: Empty function name', 2)
+  v9.CheckDefExecFailure(['var F: func = null_function', 'F()'], 'E1192: Empty function name', 2)
 enddef
 
 def Test_cmd_modifier()

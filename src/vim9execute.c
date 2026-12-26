@@ -924,10 +924,21 @@ handle_closure_in_use(ectx_T *ectx, int free_arguments)
 							- closure_count + idx];
 	    if (pt->pt_refcount > 1)
 	    {
+		int depth;
+
 		++funcstack->fs_refcount;
 		pt->pt_funcstack = funcstack;
 		pt->pt_outer.out_stack = &funcstack->fs_ga;
 		pt->pt_outer.out_frame_idx = ectx->ec_frame_idx - top;
+
+		// Loop variables not moved by ISN_ENDLOOP, because the loop was
+		// left by an exception, are now in the funcstack.
+		for (depth = 0; depth < pt->pt_outer.out_loop_size; ++depth)
+		    if (pt->pt_outer.out_loop[depth].stack == &ectx->ec_stack)
+		    {
+			pt->pt_outer.out_loop[depth].stack = &funcstack->fs_ga;
+			pt->pt_outer.out_loop[depth].var_idx -= top;
+		    }
 	    }
 	}
     }
@@ -1228,7 +1239,7 @@ invoke_defer_funcs(ectx_T *ectx)
 	    pt = functv->vval.v_partial;
 	    functv->vval.v_partial = NULL;
 
-	    name = pt->pt_func->uf_name;
+	    name = partial_name(pt);
 	    funcexe.fe_partial = pt;
 	    funcexe.fe_object = pt->pt_obj;
 	    if (funcexe.fe_object != NULL)
@@ -1655,6 +1666,13 @@ call_partial(
     int		called_emsg_before = called_emsg;
     int		res = FAIL;
     dict_T	*selfdict = NULL;
+
+    if ((tv->v_type == VAR_PARTIAL && tv->vval.v_partial == NULL)
+	    || (tv->v_type == VAR_FUNC && tv->vval.v_string == NULL))
+    {
+	emsg(_(e_empty_function_name));
+	return FAIL;
+    }
 
     if (tv->v_type == VAR_PARTIAL)
     {
@@ -2736,7 +2754,13 @@ execute_storerange(isn_T *iptr, ectx_T *ectx)
 	    n2 = tv_get_number_chk(tv_idx2, NULL);
 	bloblen = blob_len(tv_dest->vval.v_blob);
 
-	if (check_blob_index(bloblen, n1, FALSE) == FAIL
+	if (tv->v_type != VAR_BLOB || tv->vval.v_blob == NULL)
+	{
+	    // With type "any" the value was not checked at compile time.
+	    emsg(_(e_slice_requires_list_or_blob_value));
+	    status = FAIL;
+	}
+	else if (check_blob_index(bloblen, n1, FALSE) == FAIL
 		|| check_blob_range(bloblen, n1, n2, FALSE) == FAIL)
 	    status = FAIL;
 	else
@@ -3832,6 +3856,8 @@ exec_instructions(ectx_T *ectx)
 		tv->v_type = VAR_OBJECT;
 		tv->vval.v_object =
 		    alloc_object(iptr->isn_arg.construct.construct_class);
+		if (unlikely(tv->vval.v_object == NULL))
+		    goto theend;
 		break;
 
 	    // execute Ex command line
@@ -4838,8 +4864,12 @@ exec_instructions(ectx_T *ectx)
 			if (iptr->isn_arg.string == NULL)
 			    tv->vval.v_string = NULL;
 			else
+			{
 			    tv->vval.v_string =
 					     vim_strsave(iptr->isn_arg.string);
+			    if (tv->vval.v_string == NULL)
+				goto theend;
+			}
 			break;
 		    case ISN_PUSHCHANNEL:
 #ifdef FEAT_JOB_CHANNEL
@@ -5215,12 +5245,12 @@ exec_instructions(ectx_T *ectx)
 			    }
 
 			    cl = obj->obj_class;
-			    // drop the value from the stack
-			    clear_tv(tv);
-			    --ectx->ec_stack.ga_len;
-
+			    // Take a reference before dropping the value from the
+			    // stack, it may be the only one.
 			    pt->pt_obj = obj;
 			    ++obj->obj_refcount;
+			    clear_tv(tv);
+			    --ectx->ec_stack.ga_len;
 			}
 			else
 			    cl = extra->fre_class;
@@ -5643,12 +5673,27 @@ exec_instructions(ectx_T *ectx)
 		{
 		    typval_T	*tv1 = STACK_TV_BOT(-2);
 		    typval_T	*tv2 = STACK_TV_BOT(-1);
+		    exprtype_T	exprtype = iptr->isn_arg.op.op_type;
 		    int		res;
+
+		    if (exprtype != EXPR_EQUAL && exprtype != EXPR_NEQUAL
+			    && exprtype != EXPR_IS && exprtype != EXPR_ISNOT)
+		    {
+			// "<", ">", etc. with null: compare as at script level
+			SOURCING_LNUM = iptr->isn_lnum;
+			res = typval_compare(tv1, tv2, exprtype,
+						      iptr->isn_arg.op.op_ic);
+			clear_tv(tv2);
+			--ectx->ec_stack.ga_len;
+			if (res == FAIL)
+			    goto on_error;
+			break;
+		    }
 
 		    res = typval_compare_null(tv1, tv2);
 		    if (res == MAYBE)
 			goto on_error;
-		    if (iptr->isn_arg.op.op_type == EXPR_NEQUAL)
+		    if (exprtype == EXPR_NEQUAL || exprtype == EXPR_ISNOT)
 			res = !res;
 		    clear_tv(tv1);
 		    clear_tv(tv2);
@@ -5686,12 +5731,12 @@ exec_instructions(ectx_T *ectx)
 			case EXPR_DIV:  if (arg2 == 0)
 					    div_zero = TRUE;
 					else
-					    res = arg1 / arg2;
+					    res = num_divide(arg1, arg2, NULL);
 					break;
 			case EXPR_REM:  if (arg2 == 0)
 					    div_zero = TRUE;
 					else
-					    res = arg1 % arg2;
+					    res = num_modulus(arg1, arg2, NULL);
 					break;
 			case EXPR_SUB: res = arg1 - arg2; break;
 			case EXPR_ADD: res = arg1 + arg2; break;
@@ -6408,6 +6453,7 @@ exec_instructions(ectx_T *ectx)
 			    && dict_tv->vval.v_dict != NULL
 			    && (tv->v_type == VAR_FUNC
 				|| (tv->v_type == VAR_PARTIAL
+				    && tv->vval.v_partial != NULL
 				    && (tv->vval.v_partial->pt_auto
 				     || tv->vval.v_partial->pt_dict == NULL))))
 		    dict_tv->vval.v_dict =
@@ -6867,11 +6913,22 @@ call_def_function(
     CLEAR_FIELD(ectx);
     ectx.ec_dfunc_idx = ufunc->uf_dfunc_idx;
     ga_init2(&ectx.ec_stack, sizeof(typval_T), 500);
-    if (GA_GROW_FAILS(&ectx.ec_stack, 20))
+
     {
-	funcdepth_decrement();
-	return FAIL;
+	dfunc_T	*dfunc = ((dfunc_T *)def_functions.ga_data)
+							+ ufunc->uf_dfunc_idx;
+	int	argcount = MAX(total_argc, ufunc->uf_args.ga_len);
+	// "+ 1" for the varargs list
+	int	stack_sz = argcount + 1 + STACK_FRAME_SIZE
+				+ dfunc->df_varcount + dfunc->df_has_closure;
+
+	if (GA_GROW_FAILS(&ectx.ec_stack, stack_sz))
+	{
+	    funcdepth_decrement();
+	    return FAIL;
+	}
     }
+
     ga_init2(&ectx.ec_trystack, sizeof(trycmd_T), 10);
     ga_init2(&ectx.ec_funcrefs, sizeof(partial_T *), 10);
     ectx.ec_did_emsg_before = did_emsg_before;

@@ -1442,7 +1442,8 @@ retry:
 			    long_u	new_size;
 
 			    // Need new buffer to add bytes carried over.
-			    new_size = (long_u)(decrypted_size + linerest + 1);
+			    new_size = (long_u)(decrypted_size + linerest
+							    + conv_restlen + 1);
 			    new_buffer = lalloc(new_size, FALSE);
 			    if (new_buffer == NULL)
 			    {
@@ -5300,6 +5301,7 @@ readdir_core(
     WIN32_FIND_DATAW    wfd;
     WCHAR		*wn = NULL;	// UTF-16 name, NULL when not used.
     char_u		*p_end;
+    size_t		len;
 # else
     DIR			*dirp;
     struct dirent	*dp;
@@ -5321,14 +5323,18 @@ readdir_core(
 # endif
 
 # ifdef MSWIN
-    buf = alloc(MAXPATHL);
+    len = STRLEN(path);
+    buf = alloc(len + 3);	// room for "\\*" and NUL
     if (buf == NULL)
 	return FAIL;
-    STRNCPY(buf, path, MAXPATHL-5);
-    p = p_end = buf + STRLEN(buf);
-    MB_PTR_BACK(buf, p);
-    if (*p == '\\' || *p == '/')
-	p_end = p;
+    STRCPY(buf, path);
+    p = p_end = buf + len;
+    if (p > buf)
+    {
+	MB_PTR_BACK(buf, p);
+	if (*p == '\\' || *p == '/')
+	    p_end = p;
+    }
     STRCPY(p_end, "\\*");
 
     wn = enc_to_utf16(buf, NULL);
@@ -5853,6 +5859,7 @@ vim_tempname(
     p = tmpnam((char *)itmp);
     if (p == NULL || *p == NUL)
 	return NULL;
+    itmplen = (int)STRLEN(itmp);
 #  else
 
 #   ifdef VMS_TEMPNAM
@@ -5963,8 +5970,9 @@ match_file_list(char_u *list, char_u *sfname, char_u *ffname)
     char_u	*tail;
     char_u	*regpat;
     char	allow_dirs;
-    int		match;
+    int		match = FALSE;
     char_u	*p;
+    char_u	*ffname_alloc = NULL;
 
     tail = gettail(sfname);
 
@@ -5976,13 +5984,27 @@ match_file_list(char_u *list, char_u *sfname, char_u *ffname)
 	regpat = file_pat_to_reg_pat(buf, NULL, &allow_dirs, FALSE);
 	if (regpat == NULL)
 	    break;
+	if (allow_dirs && ffname == NULL)
+	{
+	    ffname_alloc = FullName_save(sfname, FALSE);
+	    if (ffname_alloc == NULL)
+	    {
+		vim_free(regpat);
+		break;
+	    }
+#ifdef VMS
+	    vms_remove_version(ffname_alloc);
+#endif
+	    ffname = ffname_alloc;
+	}
 	match = match_file_pat(regpat, NULL, ffname, sfname,
 						       tail, (int)allow_dirs);
 	vim_free(regpat);
 	if (match)
-	    return TRUE;
+	    break;
     }
-    return FALSE;
+    vim_free(ffname_alloc);
+    return match;
 }
 
 /*

@@ -1236,6 +1236,42 @@ def Test_tuple_variadic_min_items()
   v9.CheckSourceDefAndScriptSuccess(lines)
 enddef
 
+" Test for using a number 0 or 1 for a bool tuple item.  Unlike a bool
+" variable, the item is not converted, thus it is an error, as with a list.
+def Test_tuple_bool_item_type_check()
+  # variadic tuple, assignment
+  var lines =<< trim END
+    var t: tuple<...list<bool>> = (true, true)
+    t = (0, 0)
+  END
+  v9.CheckSourceDefAndScriptFailure(lines, 'E1012: Type mismatch; expected tuple<...list<bool>> but got tuple<number, number>', 2)
+
+  # one bool and one number
+  lines =<< trim END
+    var t: tuple<bool, bool> = (false, 0)
+  END
+  v9.CheckSourceDefAndScriptFailure(lines, 'E1012: Type mismatch; expected tuple<bool, bool> but got tuple<bool, number>', 1)
+
+  # tuple as a list item
+  lines =<< trim END
+    var l: list<tuple<bool>> = [(0,)]
+  END
+  v9.CheckSourceDefAndScriptFailure(lines, 'E1012: Type mismatch; expected list<tuple<bool>> but got list<tuple<number>>', 1)
+
+  # bool values are okay, and a bool variable still accepts 0 and 1
+  lines =<< trim END
+    var t1: tuple<bool, ...list<bool>> = (true, false, 1 == 1)
+    var t2: tuple<...list<bool>> = (true,)
+    t2 = (false, !0)
+    var l: list<tuple<bool>> = [(true,)]
+    var b: bool = 1
+    assert_equal('bool', typename(t1[2]))
+    assert_equal('bool', typename(t2[1]))
+    assert_equal(true, b)
+  END
+  v9.CheckSourceDefAndScriptSuccess(lines)
+enddef
+
 " Test for setting the type of a script variable to tuple
 func Test_tuple_scriptvar_type()
   " Uninitialized script variable should retain the type
@@ -2804,12 +2840,13 @@ func Test_tuple_typename()
   END
   call v9.CheckSourceLegacyAndVim9Success(lines)
 
-  " When a tuple item is used in a "for" loop, the type is tuple<any>
+  " When a tuple item is used in a "for" loop, it keeps its type, as in a def
+  " function
   let lines =<< trim END
     vim9script
     var l = [(1, 2)]
     for t in l
-      assert_equal('tuple<any>', typename(t))
+      assert_equal('tuple<number, number>', typename(t))
     endfor
   END
   call v9.CheckSourceScriptSuccess(lines)

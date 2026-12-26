@@ -1326,7 +1326,7 @@ empty_curbuf(
 	close_buffer(NULL, buf, action, FALSE, FALSE, FALSE);
     if (!close_others)
 	need_fileinfo = FALSE;
-    else if (retval == OK && !shortmess(SHM_FILEINFO))
+    else if (retval == OK && !msg_silent && !shortmess(SHM_FILEINFO))
 	// do_ecmd() does not display file info for a new empty buffer.
 	need_fileinfo = TRUE;
     return retval;
@@ -1983,14 +1983,10 @@ enter_buffer(buf_T *buf)
     curbuf = buf;
     ++curbuf->b_nwindows;
 
-    // Copy buffer and window local option values.  Not for a help buffer.
+    // Copy buffer and window local option values.
     buf_copy_options(buf, BCO_ENTER | BCO_NOHELP);
-    if (!buf->b_help)
-	get_winopts(buf);
+    get_winopts(buf);
 #ifdef FEAT_FOLDING
-    else
-	// Remove all folds in the window.
-	clearFolding(curwin);
     foldUpdateAll(curwin);	// update folds (later).
 #endif
 

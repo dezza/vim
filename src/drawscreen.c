@@ -296,21 +296,10 @@ update_screen(int type_arg)
 
 #ifdef FEAT_SYN_HL
     // Correct stored syntax highlighting info for changes in each displayed
-    // buffer.  Each buffer must only be done once.
+    // buffer, unless already done by an earlier syntax query.
     FOR_ALL_WINDOWS(wp)
-    {
-	if (wp->w_buffer->b_mod_set)
-	{
-	    win_T	*wwp;
-
-	    // Check if we already did this buffer.
-	    for (wwp = firstwin; wwp != wp; wwp = wwp->w_next)
-		if (wwp->w_buffer == wp->w_buffer)
-		    break;
-	    if (wwp == wp && syntax_present(wp))
-		syn_stack_apply_changes(wp->w_buffer);
-	}
-    }
+	if (wp->w_buffer->b_syn_pending)
+	    syn_stack_apply_changes(wp->w_buffer);
 #endif
 
     if (pum_redraw_in_same_position())
@@ -392,7 +381,12 @@ update_screen(int type_arg)
     // Reset b_mod_set flags.  Going through all windows is probably faster
     // than going through all buffers (there could be many buffers).
     FOR_ALL_WINDOWS(wp)
+    {
 	wp->w_buffer->b_mod_set = false;
+#ifdef FEAT_SYN_HL
+	wp->w_buffer->b_syn_redraw = 0;
+#endif
+    }
 
 #ifdef FEAT_PROP_POPUP
     // Display popup windows on top of the windows and command line.
@@ -3768,6 +3762,21 @@ redraw_listener_cleanup(void)
 	}
 	rln = next;
     }
+}
+
+/*
+ * Mark the callbacks of the redraw listeners with "copyID".
+ */
+    int
+set_ref_in_redraw_listeners(int copyID)
+{
+    int	abort = FALSE;
+
+    for (redraw_listener_T *rln = redraw_listeners; !abort && rln != NULL;
+							    rln = rln->rl_next)
+	abort = set_ref_in_callback(&rln->rl_callbacks.on_start, copyID)
+		|| set_ref_in_callback(&rln->rl_callbacks.on_end, copyID);
+    return abort;
 }
 
 /*

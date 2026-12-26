@@ -1923,7 +1923,7 @@ get_x11_windis(void)
 	did_set_error_handler = TRUE;
     }
 
-# if defined(FEAT_GUI_X11) || defined(FEAT_GUI_GTK)
+# if (defined(FEAT_GUI_X11) || defined(FEAT_GUI_GTK)) && !defined(USE_GTK4)
     if (gui.in_use)
     {
 	/*
@@ -4830,6 +4830,10 @@ theend:
 }
 #endif
 
+#define EXEC_FAILED 122     // Exit code when shell didn't execute.  Don't use
+			    // 127, some shells use that already
+#define OPEN_NULL_FAILED 123 // Exit code if /dev/null can't be opened
+
 #ifdef USE_SYSTEM
 /*
  * Use system() to start the shell: simple but slow.
@@ -4926,10 +4930,6 @@ mch_call_shell_system(
 }
 
 #else // USE_SYSTEM
-
-# define EXEC_FAILED 122    // Exit code when shell didn't execute.  Don't use
-			    // 127, some shells use that already
-# define OPEN_NULL_FAILED 123 // Exit code if /dev/null can't be opened
 
 /*
  * Don't use system(), use fork()/exec().

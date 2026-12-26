@@ -732,6 +732,14 @@ changed_common(
     pos_T	*p;
     int		add;
 
+#ifdef FEAT_SYN_HL
+    // A listener or a syntax fold can need the new state before redraw.
+    curbuf->b_syn_pending = true;
+    curbuf->b_syn_xlines += xtra;
+    if (curbuf->b_syn_redraw > lnum)
+	curbuf->b_syn_redraw = MAX(lnum, curbuf->b_syn_redraw + xtra);
+#endif
+
     // mark the buffer as modified
     changed();
 

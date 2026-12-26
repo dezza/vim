@@ -1,4 +1,4 @@
-*options.txt*	For Vim version 9.2.  Last change: 2026 Dec 06
+*options.txt*	For Vim version 9.2.  Last change: 2026 Dec 25
 
 
 		  VIM REFERENCE MANUAL	  by Bram Moolenaar
@@ -1795,7 +1795,9 @@ A jump table for the options with a short description can be found at |Q_op|.
 	that is lower than the amount of entries in the quickfix list stack,
 	entries will be removed starting from the oldest one.  If the current
 	quickfix list was removed, then the quickfix list at top of the stack
-	(the most recently created) will be used in its place.  For additional
+	(the most recently created) will be used in its place.  The option
+	cannot be changed while a quickfix command is busy, e.g. from an
+	autocommand triggered by it, this gives error E1544.  For additional
 	info, see |quickfix-stack|.
 
 				   *'cindent'* *'cin'* *'nocindent'* *'nocin'*
@@ -4021,7 +4023,7 @@ A jump table for the options with a short description can be found at |Q_op|.
 	|String| and is the |:find| command argument.  The second argument is
 	a |Boolean| and is set to |v:true| when the function is called to get
 	a List of command-line completion matches for the |:find| command.
-	The function should return a List, which is handled similarly to the
+	The function should return a |List|, which is handled similarly to the
 	return value of a |:command-completion-customlist| function.
 
 	The function can process all the directories specified in 'path'.
@@ -9274,7 +9276,7 @@ A jump table for the options with a short description can be found at |Q_op|.
 			feature}
 	This option specifies a function to be used to perform tag searches
 	(including |taglist()|).
-	The function gets the tag pattern and should return a List of matching
+	The function gets the tag pattern and should return a |List| of matching
 	tags.  See |tag-function| for an explanation of how to write the
 	function and an example.  The value can be the name of a function, a
 	|lambda| or a |Funcref|.  See |option-value-function| for more

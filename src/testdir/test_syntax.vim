@@ -1096,4 +1096,168 @@ func Test_syn_sync_grouphere_shorter_next_line()
   bw!
 endfunc
 
+" An edit can invalidate a pending match on this line or a saved stack on
+" another line, even when there has been no screen update yet.
+func Test_syntax_edit_before_redraw()
+  new
+  call setline(1, ['top', 'foo', 'BEGIN x', 'aaa', 'END', 'ccc'])
+  syn region R start=/BEGIN/ end=/END/
+  syn sync fromstart
+  redraw!
+  call assert_equal(hlID('R'), synID(3, 1, 1))
+  call setline(3, '----- x')
+  call assert_equal(0, synID(3, 7, 1))
+  call assert_equal([], synstack(4, 1))
+  call setline(3, 'BEGIN x')
+  call assert_equal([hlID('R')], synstack(4, 1))
+  redraw!
+
+  " The second edit must not shift the saved stacks a second time.
+  call append(0, 'extra')
+  call assert_equal([], synstack(7, 1))
+  call setline(2, 'TOP')
+  call assert_equal([], synstack(7, 1))
+  call assert_equal([hlID('R')], synstack(5, 1))
+
+  " Changing the rules also invalidates the current line.
+  call assert_equal(hlID('R'), synID(4, 1, 1))
+  syn clear R
+  syn match N /x/
+  call assert_equal(hlID('N'), synID(4, 7, 1))
+  bwipe!
+endfunc
+
+" The new stack returned to a script isn't the old state on the screen.
+func Test_syntax_screen_before_redraw()
+  CheckScreendump
+  let lines =<< trim END
+    set noruler noshowcmd
+    call setline(1, ['BEGIN', 'aaa', 'bbb', 'ccc', 'ddd', 'END', 'xxx'])
+    syn region R start=/BEGIN/ end=/END/
+    hi R cterm=bold
+    syn sync fromstart
+    func Change()
+      call setline(1, 'again')
+      echo synstack(5, 1)
+      call setline(1, '-----')
+    endfunc
+  END
+  call writefile(lines, 'XsynChange', 'D')
+  let buf = RunVimInTerminal('-S XsynChange', {'rows': 9, 'cols': 40})
+  call WaitForAssert({-> assert_equal(1,
+        \ term_getattr(term_scrape(buf, 5)[0].attr, 'bold'))})
+  call term_sendkeys(buf, ":call Change()\<CR>")
+  call VerifyScreenDump(buf, 'Test_syntax_before_redraw', {})
+  call StopVimInTerminal(buf)
+endfunc
+
+" Matching a freshly parsed prefix doesn't validate the old suffix.  Both
+" queries start at line 1, but the second goes beyond the refreshed entries.
+func Test_syntax_partial_reparse()
+  1new
+  call setline(1, ['BEGIN'] + repeat(['xxx'], 14))
+  syn region R start=/BEGIN/ end=/END/
+  syn sync minlines=6
+  redraw!
+  call assert_equal([hlID('R')], synstack(12, 1))
+  call setline(1, '-----')
+  call assert_equal([], synstack(4, 1))
+  call assert_equal([], synstack(12, 1))
+  bwipe!
+endfunc
+
+" Both stacks contain R at line 4, but only the new one has a known end.
+func Test_syntax_multiline_end_after_edit()
+  1new
+  call setline(1, ['BEGIN', 'none', 'tmp', 'STOP', 'after', 'after'])
+  syn region R start=/BEGIN/ end=/END\ntmp\nSTOP/
+  syn sync fromstart linebreaks=2
+  redraw!
+  call assert_equal([hlID('R')], synstack(4, 1))
+  call assert_equal([hlID('R')], synstack(6, 1))
+  call setline(2, 'END')
+  redraw!
+  call assert_equal([], synstack(6, 1))
+  bwipe!
+endfunc
+
+" The end pattern may use the exact case of the captured start text.
+func Test_syntax_extmatch_case_after_edit()
+  1new
+  call setline(1, ['BEGIN:a', 'none', 'tmp', 'STOP:a', 'after'])
+  syn case ignore
+  syn region R start=/BEGIN:\z(\w\)/ end=/\CSTOP:\z1/
+  syn sync fromstart
+  redraw!
+  call assert_equal([hlID('R')], synstack(3, 1))
+  call assert_equal([], synstack(5, 1))
+  call setline(1, 'BEGIN:A')
+  redraw!
+  call assert_equal([hlID('R')], synstack(5, 1))
+  bwipe!
+endfunc
+
+" Resume normal matching after a sync point, including the region's nextgroup.
+func Test_syn_sync_region_restart()
+  for sync in ['R /BEGIN/', 'NONE /RESET/']
+    new
+    call setline(1, ['RESET BEGIN END', 'xyz', 'xyz'])
+    syn region R start=/BEGIN/ end=/END/ nextgroup=N skipnl
+    syn region N start=/x/ end=/Z/ contained
+    syn sync minlines=1
+    execute 'syn sync match Sync grouphere' sync
+    call assert_equal([hlID('N')], synstack(3, 1), sync)
+    bwipe!
+  endfor
+
+  new
+  call setline(1, ['/*', 'abc', '*/', 'xyz'])
+  syn region R start=+/\*+ end=+\*/+ nextgroup=N skipnl
+  syn match N /x/ contained
+  syn sync ccomment R minlines=1
+  call assert_equal([hlID('N')], synstack(4, 1))
+  bwipe!
+endfunc
+
+" Finishing an undisplayed line must consume a match at the NUL, too.
+func Test_syntax_region_start_at_eol()
+  new
+  call setline(1, ['foo', 'xxx', 'END', 'zzz'])
+  syn region R start=/foo\zs$/ end=/END/
+  syn sync fromstart
+  call assert_equal([hlID('R')], synstack(2, 1))
+  redraw!
+  call assert_equal([hlID('R')], synstack(2, 1))
+  bwipe!
+endfunc
+
+func s:SynTimeoutSkip()
+  " Wait until the search timer actually interrupts a known match.
+  call WaitFor({-> 'BEGIN' !~# 'BEG[I]N'})
+  let b:during_timeout = synID(4, 1, 1)
+  return 0
+endfunc
+
+" A search timeout is not a redraw timeout.  Once searchpair() returns the
+" missed start must not be cached as an empty stack.
+func Test_syntax_search_timeout()
+  CheckFeature reltime
+  for engine in [0, 1, 2]
+    let &re = engine
+    new
+    call setline(1, ['( BEGIN', 'xxx', 'xxx', ')xx', 'END', 'zzz'])
+    syn region R start=/BEG[I]N/ end=/EN[D]/
+    syn sync fromstart
+    let msg = $'regexpengine={engine}'
+    call assert_equal(4, searchpair('(', '', ')', 'nW',
+          \ function('s:SynTimeoutSkip'), 0, 50), msg)
+    call assert_equal(0, b:during_timeout, msg)
+    call assert_equal([hlID('R')], synstack(4, 1), msg)
+    call assert_equal(hlID('R'), synID(4, 2, 1), msg)
+    call assert_equal([], synstack(6, 1), msg)
+    bwipe!
+  endfor
+  set re&
+endfunc
+
 " vim: shiftwidth=2 sts=2 expandtab

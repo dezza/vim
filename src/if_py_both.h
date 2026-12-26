@@ -1180,9 +1180,10 @@ VimToPython(typval_T *our_tv, int depth, PyObject *lookup_dict)
 	return ret;
     }
     else if (our_tv->v_type == VAR_BLOB)
-	ret = PyBytes_FromStringAndSize(
-		(char*) our_tv->vval.v_blob->bv_ga.ga_data,
-		(Py_ssize_t) our_tv->vval.v_blob->bv_ga.ga_len);
+	// A null Blob is converted like an empty Blob.
+	ret = PyBytes_FromStringAndSize(our_tv->vval.v_blob == NULL ? ""
+		: (char*) our_tv->vval.v_blob->bv_ga.ga_data,
+		(Py_ssize_t) blob_len(our_tv->vval.v_blob));
     else
     {
 	Py_INCREF(Py_None);
@@ -1984,7 +1985,10 @@ DictionarySetattr(PyObject *self_obj, char *name, PyObject *valObject)
 
     if (strcmp(name, "locked") == 0)
     {
-	if (self->dict->dv_lock == VAR_FIXED)
+	// Also when VAR_LOCKED is set, e.g. while map() is going over the
+	// dict, or after ":lockvar", resetting the lock would also remove
+	// VAR_FIXED.
+	if (self->dict->dv_lock & VAR_FIXED)
 	{
 	    PyErr_SET_STRING(PyExc_TypeError,
 		    N_("cannot modify fixed dictionary"));
@@ -7202,6 +7206,8 @@ ConvertToPyObject(typval_T *tv)
 					  ? (char_u *)"" : tv->vval.v_string,
 					  0, NULL, NULL, TRUE);
 	case VAR_PARTIAL:
+	    if (tv->vval.v_partial == NULL)
+		return NEW_FUNCTION((char_u *)"", 0, NULL, NULL, TRUE);
 	    if (tv->vval.v_partial->pt_argc)
 	    {
 		argv = PyMem_New(typval_T, (size_t)tv->vval.v_partial->pt_argc);
@@ -7212,15 +7218,15 @@ ConvertToPyObject(typval_T *tv)
 		argv = NULL;
 	    if (tv->vval.v_partial->pt_dict != NULL)
 		tv->vval.v_partial->pt_dict->dv_refcount++;
-	    return NEW_FUNCTION(tv->vval.v_partial == NULL
-			     ? (char_u *)"" : partial_name(tv->vval.v_partial),
+	    return NEW_FUNCTION(partial_name(tv->vval.v_partial),
 				tv->vval.v_partial->pt_argc, argv,
 				tv->vval.v_partial->pt_dict,
 				tv->vval.v_partial->pt_auto);
 	case VAR_BLOB:
-	    return PyBytes_FromStringAndSize(
-		(char*) tv->vval.v_blob->bv_ga.ga_data,
-		(Py_ssize_t) tv->vval.v_blob->bv_ga.ga_len);
+	    // A null Blob is converted like an empty Blob.
+	    return PyBytes_FromStringAndSize(tv->vval.v_blob == NULL ? ""
+		: (char*) tv->vval.v_blob->bv_ga.ga_data,
+		(Py_ssize_t) blob_len(tv->vval.v_blob));
 	case VAR_UNKNOWN:
 	case VAR_ANY:
 	case VAR_VOID:

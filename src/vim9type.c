@@ -54,10 +54,14 @@ copy_type(type_T *type, garray_T *type_gap)
     *copy = *type;
     copy->tt_flags &= ~TTFLAG_STATIC;
 
-    if (type->tt_args != NULL
-	   && func_type_add_arg_types(copy, type->tt_argcount, type_gap) == OK)
+    if (type->tt_args != NULL)
+    {
+	// The copy must not use the argument types of "type".
+	if (func_type_add_arg_types(copy, type->tt_argcount, type_gap) == FAIL)
+	    return type;
 	for (int i = 0; i < type->tt_argcount; ++i)
 	    copy->tt_args[i] = type->tt_args[i];
+    }
 
     return copy;
 }
@@ -75,6 +79,9 @@ copy_type_deep_rec(type_T *type, garray_T *type_gap, garray_T *seen_types)
 	    return ((type_T **)seen_types->ga_data)[i * 2 + 1];
 
     type_T *copy = copy_type(type, type_gap);
+    if (copy == type)
+	// out of memory, "type" must not be changed
+	return type;
     if (ga_grow(seen_types, 1) == FAIL)
 	return copy;
     ((type_T **)seen_types->ga_data)[seen_types->ga_len * 2] = type;
@@ -362,7 +369,8 @@ get_list_type(type_T *member_type, garray_T *type_gap)
     // Not a common type, create a new entry.
     type = get_type_ptr(type_gap);
     if (type == NULL)
-	return &t_any;
+	// out of memory: keep at least the kind of container
+	return &t_list_any;
     type->tt_type = VAR_LIST;
     type->tt_member = member_type;
     type->tt_argcount = 0;
@@ -388,13 +396,14 @@ get_tuple_type(garray_T *tuple_types_gap, garray_T *type_gap)
     // Not a common type, create a new entry.
     type = get_type_ptr(type_gap);
     if (type == NULL)
-	return &t_any;
+	// out of memory: keep at least the kind of container
+	return &t_tuple_any;
     type->tt_type = VAR_TUPLE;
     type->tt_member = NULL;
     if (typecount > 0)
     {
 	if (tuple_type_add_types(type, typecount, type_gap) == FAIL)
-	    return &t_any;
+	    return &t_tuple_any;
 	mch_memmove(type->tt_args, tuple_types, sizeof(type_T *) * typecount);
     }
     type->tt_argcount = typecount;
@@ -430,7 +439,8 @@ get_dict_type(type_T *member_type, garray_T *type_gap)
     // Not a common type, create a new entry.
     type = get_type_ptr(type_gap);
     if (type == NULL)
-	return &t_any;
+	// out of memory: keep at least the kind of container
+	return &t_dict_any;
     type->tt_type = VAR_DICT;
     type->tt_member = member_type;
     type->tt_argcount = 0;
@@ -1309,6 +1319,10 @@ check_tuple_type_maybe(
 	else
 	    actual_type = actual->tt_args[i];
 
+	// A tuple item is not converted.  It must be a bool (like a list item).
+	if (exp_type->tt_type == VAR_BOOL && actual_type->tt_type == VAR_NUMBER)
+	    return FAIL;
+
 	// An item with type "any" is checked at runtime
 	int r = check_type_maybe(exp_type, actual_type, FALSE, where);
 	if (r == FAIL)
@@ -1938,6 +1952,9 @@ parse_type_func(
     else
     {
 	type = alloc_func_type(ret_type, argcount, type_gap);
+	// out of memory when a static type is returned, it must not be changed
+	if (type->tt_flags & TTFLAG_STATIC)
+	    return NULL;
 	type->tt_flags = flags;
 	if (argcount > 0)
 	{
@@ -2509,7 +2526,8 @@ common_type_var_func(
 	int i;
 
 	*dest = alloc_func_type(common, argcount, type_gap);
-	if (type1->tt_args != NULL && type2->tt_args != NULL)
+	if (((*dest)->tt_flags & TTFLAG_STATIC) == 0
+		&& type1->tt_args != NULL && type2->tt_args != NULL)
 	{
 	    if (func_type_add_arg_types(*dest, argcount,
 			type_gap) == OK)
@@ -2522,6 +2540,10 @@ common_type_var_func(
 	// Use -1 for "tt_argcount" to indicate an unknown number of
 	// arguments.
 	*dest = alloc_func_type(common, -1, type_gap);
+
+    // out of memory when a static type is returned, it must not be changed
+    if ((*dest)->tt_flags & TTFLAG_STATIC)
+	return;
 
     // Use the minimum of min_argcount.
     (*dest)->tt_min_argcount =

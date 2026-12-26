@@ -1326,6 +1326,15 @@ def Test_class_default_new()
     assert_equal('', a.r)
   END
   v9.CheckSourceSuccess(lines)
+
+  # The default constructor has an argument for each object variable, more
+  # than fit in the initial execution stack.  Only detected with ASan or
+  # valgrind.
+  lines = ['vim9script', 'class A']
+        + range(500)->mapnew((_, i) => $'  var v{i} = {i}')
+        + ['endclass', 'assert_equal(499, A.new().v499)',
+           'assert_equal(7, A.new(7).v0)']
+  v9.CheckSourceSuccess(lines)
 enddef
 
 " Constructors with "this.name" arguments and their type checks
@@ -3983,6 +3992,32 @@ def Test_new_return_type()
   END
   v9.CheckSourceFailure(lines, 'E1365: Cannot use a return type with the "new" method', 9)
 enddef
+
+" Test for sourcing the script again from a class variable initializer.
+" The problem is only detected with valgrind or ASAN.
+func Test_class_member_init_sources_script()
+  func g:SourceAgain()
+    let g:depth += 1
+    if g:depth == 1
+      source Xclassinit.vim
+    endif
+    return 1
+  endfunc
+  for kind in ['class', 'enum']
+    let lines = ['vim9script', kind .. ' Foo']
+    if kind == 'enum'
+      let lines += ['  A, B']
+    endif
+    let lines += ['  static var x: number = g:SourceAgain()', 'end' .. kind,
+          \ 'g:result = Foo.x']
+    call writefile(lines, 'Xclassinit.vim', 'D')
+    let g:depth = 0
+    source Xclassinit.vim
+    call assert_equal(1, g:result)
+  endfor
+  delfunc g:SourceAgain
+  unlet g:depth g:result
+endfunc
 
 " Test for checking a member initialization type at run time.
 def Test_runtime_type_check_for_member_init()
@@ -7783,6 +7818,26 @@ def Test_object_funcref_call_directly()
     endclass
     var a = A.new(5)
     assert_equal('object<A>5', (a.M)())
+  END
+  v9.CheckSourceSuccess(lines)
+enddef
+
+" Getting the method of a temporary object in a :def function used the
+" object after it was freed.  Only detected with ASan or valgrind.
+def Test_object_funcref_temp_object()
+  var lines =<< trim END
+    vim9script
+    class C
+      var s = 'abc'
+      def Foo(): string
+        return this.s
+      enddef
+    endclass
+    def Get(): func(): string
+      return C.new().Foo
+    enddef
+    var F = Get()
+    assert_equal('abc', F())
   END
   v9.CheckSourceSuccess(lines)
 enddef

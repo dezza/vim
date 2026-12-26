@@ -155,6 +155,8 @@ static int fg_b = 0;
 static int bg_r = 255;
 static int bg_g = 255;
 static int bg_b = 255;
+// Dark/light result derived from the OSC 11 response in check_for_color_response().
+static bool bg_is_dark = false;
 
 // Request background color report:
 static termrequest_T rbg_status = TERMREQUEST_INIT;
@@ -1164,17 +1166,15 @@ static tcap_entry_T builtin_amiga[] = {
     {(int)KS_UE,	"\033[0m"},
     {(int)KS_CZH,	"\033[3m"},
     {(int)KS_CZR,	"\033[0m"},
-#if defined(__amigaos4__) || defined(__MORPHOS__) || defined(__AROS__)
     {(int)KS_CCO,	"8"},		// allow 8 colors
-# ifdef TERMINFO
+#ifdef TERMINFO
     {(int)KS_CAB,	"\033[4%p1%dm"},// set background color
     {(int)KS_CAF,	"\033[3%p1%dm"},// set foreground color
-# else
+#else
     {(int)KS_CAB,	"\033[4%dm"},	// set background color
     {(int)KS_CAF,	"\033[3%dm"},	// set foreground color
-# endif
-    {(int)KS_OP,	"\033[m"},	// reset colors
 #endif
+    {(int)KS_OP,	"\033[m"},	// reset colors
     {(int)KS_MS,	"y"},
     {(int)KS_UT,	"y"},		// guessed
     {(int)KS_LE,	"\b"},
@@ -3689,6 +3689,7 @@ term_ul_color(int n)
  * rxvt and derivatives. This variable contains either two or three
  * values separated by semicolons; we want the last value in either
  * case. If this value is 0-6 or 8, our background is dark.
+ * When an OSC 11 response has been received, use that color to decide.
  */
     char_u *
 term_bg_default(void)
@@ -3698,6 +3699,13 @@ term_bg_default(void)
     return (char_u *)"dark";
 #else
     char_u	*p;
+
+# ifdef FEAT_TERMRESPONSE
+    // If the terminal responded to an OSC 11 background-color query, use
+    // that value - it is more reliable than the heuristics below.
+    if (rbg_status.tr_progress == STATUS_GOT)
+	return bg_is_dark ? (char_u *)"dark" : (char_u *)"light";
+# endif
 
     if (STRCMP(T_NAME, "linux") == 0
 	    || STRCMP(T_NAME, "screen.linux") == 0
@@ -6559,6 +6567,7 @@ check_for_color_response(char_u *resp, int len)
 			bg_r = rval;
 			bg_g = gval;
 			bg_b = bval;
+			bg_is_dark = *new_bg_val == 'd';
 #endif
 			if (!option_was_set((char_u *)"bg")
 				      && STRCMP(p_bg, new_bg_val) != 0)
