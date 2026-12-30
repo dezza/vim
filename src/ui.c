@@ -447,6 +447,10 @@ inchar_loop(
 	    continue;
 	}
 	// Timed out or interrupted with no character available.
+#ifdef FEAT_GTK_DISPATCH
+	if (gui.in_use && got_int)
+	    return 0;
+#endif
 
 # ifndef ELAPSED_FUNC
 	// estimate the elapsed time
@@ -537,6 +541,10 @@ ui_wait_for_chars_or_timer(
 # endif
 	if (wait_func(due_time, interrupted, ignore_input))
 	    return OK;
+#ifdef FEAT_GTK_DISPATCH
+	if (gui.in_use && got_int)
+	    return FAIL;
+#endif
 	if ((interrupted != NULL && *interrupted)
 # ifdef FEAT_JOB_CHANNEL
 		|| brief_wait
@@ -761,7 +769,13 @@ ui_breakcheck_force(int force)
 
 #ifdef FEAT_GUI
     if (gui.in_use)
+#ifdef FEAT_GTK_DISPATCH
+    {
+        gui_host_breakcheck();
+    }
+#else
 	gui_mch_update();
+#endif
     else
 #endif
 	mch_breakcheck(force);
@@ -907,6 +921,12 @@ add_to_input_buf(char_u *s, int len)
 
     while (len--)
 	inbuf[inbufcount++] = *s++;
+#ifdef FEAT_GTK_DISPATCH
+    if (gui.in_use)
+    {
+        gui_host_input();
+    }
+#endif
 }
 
 /*

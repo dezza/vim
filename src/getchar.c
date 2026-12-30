@@ -2655,7 +2655,15 @@ parse_queued_messages(void)
 # ifdef FEAT_SOCKETSERVER
 	socketserver_parse_messages();
 # endif
+# ifdef FEAT_GTK_DISPATCH
+        if (gui.in_use && !textlock && entered == 1)
+            gui_host_drain(FALSE);
+# endif
 # ifdef FEAT_JOB_CHANNEL
+#  ifdef FEAT_GTK_DISPATCH
+        if (gui.in_use && !textlock)
+            gui_host_service_io();
+#  endif
 	// Write any buffer lines still to be written.
 	channel_write_any_lines();
 

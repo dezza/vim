@@ -230,7 +230,11 @@ vim_form_resize_idle_cb(VimForm *self)
 	    gtk_widget_set_size_request(GTK_WIDGET(self), -1, -1);
 	}
 
+#ifdef FEAT_GTK_DISPATCH
+        gui_host_size(self->last_width, self->last_height);
+#else
 	gui_resize_shell(self->last_width, self->last_height);
+#endif
     }
 
 exit:

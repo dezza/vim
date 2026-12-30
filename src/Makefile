@@ -1239,6 +1239,9 @@ GTK_TESTTARGET  = gui
 GTK_BUNDLE	=
 
 ### GTK4 GUI
+# Experimental Linux GTK4 host. Enable both settings together (requires XCB).
+#GTK4_HOST_DEFS = -DVIM_GTK_DISPATCH
+#GTK4_HOST_LIBS = -lxcb
 GTK4_SRC	= gui.c gui_gtk4.c gui_gtk4_f.c \
 			gui_gtk4_cb.c \
 			gui_gtk4_da.c \
@@ -1254,11 +1257,11 @@ GTK4_OBJ	= objects/gui.o objects/gui_gtk4.o \
 			objects/gui_gtk4_tb.o \
 			objects/gui_gtk4_menu.o \
 			$(GRESOURCE_OBJ)
-GTK4_DEFS	= -DFEAT_GUI_GTK $(NARROW_PROTO)
+GTK4_DEFS	= $(GTK4_HOST_DEFS) -DFEAT_GUI_GTK $(NARROW_PROTO)
 GTK4_IPATH	= $(GUI_INC_LOC)
 GTK4_LIBS_DIR	= $(GUI_LIB_LOC)
 GTK4_LIBS1	=
-GTK4_LIBS2	= $(GTK_LIBNAME)
+GTK4_LIBS2	= $(GTK_LIBNAME) $(GTK4_HOST_LIBS)
 GTK4_INSTALL	= install_normal install_gui_extra
 GTK4_TARGETS	= installglinks
 GTK4_MAN_TARGETS = yes
@@ -3420,7 +3423,7 @@ objects/gui_gtk_gresources.o: auto/gui_gtk_gresources.c
 objects/gui_gtk_x11.o: gui_gtk_x11.c
 	$(CCC) -o $@ gui_gtk_x11.c
 
-objects/gui_gtk4.o: gui_gtk4.c
+objects/gui_gtk4.o: gui_gtk4.c gui_gtk_host.h gui_gtk_stack.h
 	$(CCC) -o $@ gui_gtk4.c
 
 objects/gui_gtk4_f.o: gui_gtk4_f.c

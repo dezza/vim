@@ -478,6 +478,9 @@ x_restore_state(void)
     ui_breakcheck_reset();
     no_wait_return = 0;
     vgetc_busy = 0;
+#ifdef FEAT_GTK_DISPATCH
+    no_zero_mapping = 0;
+#endif
 # ifdef FEAT_EVAL
     emsg_skip = 0;
 # endif
@@ -1460,6 +1463,10 @@ main_loop(
     clear_oparg(&oa);
     while (!cmdwin || cmdwin_result == 0)
     {
+#ifdef FEAT_GTK_DISPATCH
+        if (!cmdwin && !noexmode)
+            gui_host_boundary();
+#endif
 	if (stuff_empty())
 	{
 	    did_check_timestamps = FALSE;
