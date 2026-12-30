@@ -102,9 +102,6 @@ gtk3_await(gpointer dialog, int native)
     gulong response, destroyed = 0;
     int gone = FALSE;
 
-    if (!outer)
-        return native ? gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog))
-                      : gtk_dialog_run(GTK_DIALOG(dialog));
     if (!entered || g_main_depth() != 1 || live_dialog)
         return GTK_RESPONSE_CANCEL;
 
@@ -6969,12 +6966,8 @@ gui_mch_draw_part_cursor(int w, int h, guicolor_T color)
 gui_mch_update(void)
 {
 #ifdef FEAT_GTK_DISPATCH
-    if (outer)
-    {
-        host_update();
-        return;
-    }
-#endif
+    host_update();
+#else
     int cnt = 0;	// prevent endless loop
     while (g_main_context_pending(NULL) && !vim_is_input_buf_full()
 	    && ++cnt < 100)
@@ -6988,6 +6981,7 @@ gui_mch_update(void)
 #endif
 	g_main_context_iteration(NULL, TRUE);
     }
+#endif
 }
 
     static timeout_cb_type
