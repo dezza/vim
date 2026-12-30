@@ -114,8 +114,6 @@ SRC += \
 	evalfunc.c \
 	evalvars.c \
 	evalwindow.c \
-	event_core.c \
-	event_input.c \
 	ex_cmds.c \
 	ex_cmds2.c \
 	ex_docmd.c \

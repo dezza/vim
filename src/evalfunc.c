@@ -9734,17 +9734,6 @@ f_inputlist(typval_T *argvars, typval_T *rettv)
 
 static garray_T	    ga_userinput = {0, 0, sizeof(tasave_T), 4, NULL};
 
-#ifdef EXITFREE
-    void
-free_inputsave(void)
-{
-    while (ga_userinput.ga_len > 0)
-	discard_typeahead((tasave_T *)ga_userinput.ga_data
-						    + --ga_userinput.ga_len);
-    ga_clear(&ga_userinput);
-}
-#endif
-
 /*
  * "inputrestore()" function
  */
@@ -9771,26 +9760,16 @@ f_inputrestore(typval_T *argvars UNUSED, typval_T *rettv)
     static void
 f_inputsave(typval_T *argvars UNUSED, typval_T *rettv)
 {
-    tasave_T prepared;
-    tasave_T *saved;
-
-    // Preparation can invoke callbacks which grow or change the save stack.
-    // Do not obtain a destination pointer until all of it has finished.
-    if (prepare_typeahead(&prepared) == FAIL)
+    // Add an entry to the stack of typeahead storage.
+    if (ga_grow(&ga_userinput, 1) == OK)
     {
-	rettv->vval.v_number = 1;
-	return;
+	save_typeahead((tasave_T *)(ga_userinput.ga_data)
+						       + ga_userinput.ga_len);
+	++ga_userinput.ga_len;
+	// default return is zero == OK
     }
-    if (ga_grow(&ga_userinput, 1) == FAIL)
-    {
-	discard_typeahead(&prepared);
-	rettv->vval.v_number = 1;
-	return;
-    }
-    saved = (tasave_T *)ga_userinput.ga_data + ga_userinput.ga_len;
-    *saved = prepared;
-    save_prepared_typeahead(saved);
-    ++ga_userinput.ga_len;
+    else
+	rettv->vval.v_number = 1; // Failed
 }
 
 /*

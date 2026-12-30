@@ -2622,7 +2622,7 @@ getcmdline_int(
 		    // Get next (two) character(s).  Do not change any
 		    // modifyOtherKeys ESC sequence to a normal key for
 		    // CTRL-SHIFT-V.
-		    c = get_literal(mod_mask & MOD_MASK_SHIFT, FALSE, FALSE, NULL);
+		    c = get_literal(mod_mask & MOD_MASK_SHIFT);
 
 		    do_abbr = FALSE;	    // don't do abbreviation now
 		    extra_char = NUL;
@@ -2663,7 +2663,7 @@ getcmdline_int(
 #endif
 
 	case K_PS:
-		bracketed_paste(PASTE_CMDLINE, FALSE, NULL, FALSE, FALSE, NULL);
+		bracketed_paste(PASTE_CMDLINE, FALSE, NULL);
 		goto cmdline_changed;
 
 	default:
@@ -3267,7 +3267,7 @@ getexmodeline(
 
 	if (c1 == K_PS)
 	{
-	    bracketed_paste(PASTE_EX, FALSE, &line_ga, FALSE, FALSE, NULL);
+	    bracketed_paste(PASTE_EX, FALSE, &line_ga);
 	    goto redraw;
 	}
 

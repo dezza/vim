@@ -12,7 +12,6 @@
  */
 
 #include "vim.h"
-#include "event_input.h"
 
 /*
  * Horiziontal and vertical steps used when scrolling.
@@ -27,93 +26,6 @@ static int stl_click_handler_regions(stl_click_region_T *regions,
 				    int region_count, int winid,
 				    char_u *area_name, int mrow, int mcol,
 				    int which_button, int mods);
-static int got_click = FALSE;	// accepted press; retired with held_button
-static int in_tab_line = FALSE;	// mouse clicked in tab line
-static int in_tabpanel = FALSE;	// mouse clicked in tabpanel
-static mouse_episode_T *accepted_episode;
-
-    mouse_episode_T *
-mouse_episode_new(void)
-{
-    static unsigned long next_id;
-    mouse_episode_T *episode = ALLOC_CLEAR_ONE_ID(mouse_episode_T, aid_mouse_episode);
-
-    if (episode != NULL)
-    {
-	episode->refs = 1;
-	episode->state = ME_PENDING;
-	episode->id = ++next_id;
-#ifdef FEAT_EVAL
-	++mouse_episode_count;
-#endif
-    }
-    return episode;
-}
-
-    void
-mouse_episode_ref(mouse_episode_T *episode)
-{
-    if (episode != NULL)
-	++episode->refs;
-}
-
-    void
-mouse_episode_unref(mouse_episode_T *episode)
-{
-    if (episode != NULL && --episode->refs == 0)
-    {
-#ifdef FEAT_EVAL
-	--mouse_episode_count;
-#endif
-	vim_free(episode);
-    }
-}
-
-    void
-mouse_episode_retire(mouse_episode_T *episode)
-{
-    if (episode == NULL)
-	return;
-    episode->state = ME_RETIRED;
-    if (accepted_episode == episode)
-    {
-	accepted_episode = NULL;
-	got_click = FALSE;
-	mouse_episode_unref(episode);
-    }
-}
-
-    static int
-mouse_episode_accept(mouse_event_T *event)
-{
-    mouse_episode_T *episode = event == NULL ? NULL : event->press;
-
-    if (episode == NULL || episode->state == ME_RETIRED)
-	return false;
-    if (accepted_episode != episode)
-    {
-	mouse_episode_retire(accepted_episode);
-	mouse_episode_ref(episode);
-	accepted_episode = episode;
-    }
-    episode->state = ME_ACCEPTED;
-    episode->winid = curwin->w_id;
-    return true;
-}
-
-    int
-mouse_event_authorized(mouse_event_T *event)
-{
-    mouse_episode_T *episode = mouse_event_episode(event);
-
-    return episode != NULL && episode->state == ME_ACCEPTED;
-}
-
-    mouse_episode_T *
-mouse_accepted_episode(void)
-{
-    return accepted_episode;
-}
 
     void
 mouse_set_vert_scroll_step(long step)
@@ -308,16 +220,16 @@ get_fpos_of_mouse(pos_T *mpos)
  *
  * Return TRUE if start_arrow() should be called for edit mode.
  */
-    static int
-do_mouse_impl(
+    int
+do_mouse(
     oparg_T	*oap,		// operator argument, can be NULL
     int		c,		// K_LEFTMOUSE, etc
     int		dir,		// Direction to 'put' if necessary
     long	count,
-    int		fixindent,
-    mouse_event_T **provenance)
+    int		fixindent)	// PUT_FIXINDENT if fixing indent necessary
 {
     static int	do_always = FALSE;	// ignore 'mouse' setting next time
+    static int	got_click = FALSE;	// got a click some time back
 
     int		which_button;	// MOUSE_LEFT, _MIDDLE or _RIGHT
     int		is_click = FALSE; // If FALSE it's a drag or release event
@@ -326,6 +238,8 @@ do_mouse_impl(
     pos_T	start_visual;
     int		moved;		// Has cursor moved?
     int		in_status_line;	// mouse in status line
+    static int	in_tab_line = FALSE; // mouse clicked in tab line
+    static int	in_tabpanel = FALSE; // mouse clicked in tabpanel
 #ifdef FEAT_TABPANEL
     static bool	in_tabpanel_scrollbar = false; // dragging tabpanel scrollbar
 #endif
@@ -371,8 +285,6 @@ do_mouse_impl(
     for (;;)
     {
 	which_button = get_mouse_button(KEY2TERMCAP1(c), &is_click, &is_drag);
-	if (!is_click && c != K_MOUSEMOVE && !mouse_event_authorized(*provenance))
-	    return FALSE;
 	if (is_drag)
 	{
 	    // If the next character is the same mouse event then use that
@@ -389,17 +301,9 @@ do_mouse_impl(
 		// Need to get the character, peeking doesn't get the actual
 		// one.
 		nc = safe_vgetc();
-		if (c == nc && mouse_event_episode(*provenance)
-			== mouse_event_episode(mouse_input_event))
-		{
-		    mouse_event_ref(mouse_input_event);
-		    mouse_event_unref(*provenance);
-		    *provenance = mouse_input_event;
+		if (c == nc)
 		    continue;
-		}
 		vungetc(nc);
-		mouse_input_set(*provenance,
-				 *provenance == NULL ? NULL : (*provenance)->origin);
 		mouse_row = save_mouse_row;
 		mouse_col = save_mouse_col;
 	    }
@@ -442,8 +346,6 @@ do_mouse_impl(
     // Ignore drag and release events if we didn't get a click.
     if (is_click)
     {
-	if (!mouse_episode_accept(*provenance))
-	    return FALSE;
 	got_click = TRUE;
 	in_tab_line = FALSE;
 	in_tabpanel = FALSE;
@@ -453,11 +355,11 @@ do_mouse_impl(
     }
     else
     {
-	if (!mouse_event_authorized(*provenance))
+	if (!got_click)			// didn't get click, ignore
 	    return FALSE;
 	if (!is_drag)			// release, reset got_click
 	{
-	    mouse_episode_retire(mouse_event_episode(*provenance));
+	    got_click = FALSE;
 	    if (in_tab_line || in_tabpanel
 #ifdef FEAT_TABPANEL
 		    || in_tabpanel_scrollbar
@@ -491,7 +393,7 @@ do_mouse_impl(
 	if (count > 1)
 	    stuffnumReadbuff(count);
 	stuffcharReadbuff(Ctrl_T);
-	mouse_episode_retire(mouse_event_episode(*provenance));
+	got_click = FALSE;		// ignore drag&release now
 	return FALSE;
     }
 
@@ -844,7 +746,7 @@ do_mouse_impl(
 	    }
 # ifdef FEAT_MENU
 	    show_popupmenu();
-	    mouse_episode_retire(mouse_event_episode(*provenance));
+	    got_click = FALSE;	// ignore release events
 # endif
 	    return (jump_flags & CURSOR_MOVED) != 0;
 #else
@@ -901,7 +803,7 @@ do_mouse_impl(
     // next mouse click.
     if (!is_drag && oap != NULL && oap->op_type != OP_NOP)
     {
-	mouse_episode_retire(mouse_event_episode(*provenance));
+	got_click = FALSE;
 	oap->motion_type = MCHAR;
     }
 
@@ -912,10 +814,6 @@ do_mouse_impl(
     // JUMP!
     jump_flags = jump_to_mouse(jump_flags,
 			oap == NULL ? NULL : &(oap->inclusive), which_button);
-    if (is_click && accepted_episode == mouse_event_episode(*provenance))
-	accepted_episode->winid = dragwin != NULL
-		&& (jump_flags & (IN_STATUS_LINE | IN_SEP_LINE))
-						 ? dragwin->w_id : curwin->w_id;
 
 #ifdef FEAT_MENU
     // A click in the window toolbar has no side effects.
@@ -1122,7 +1020,7 @@ do_mouse_impl(
 	    do_cmdline_cmd((char_u *)".cc");
 	else					// location list window
 	    do_cmdline_cmd((char_u *)".ll");
-	mouse_episode_retire(mouse_event_episode(*provenance));
+	got_click = FALSE;		// ignore drag&release now
     }
 #endif
 
@@ -1134,7 +1032,7 @@ do_mouse_impl(
 	if (State & MODE_INSERT)
 	    stuffcharReadbuff(Ctrl_O);
 	stuffcharReadbuff(Ctrl_RSB);
-	mouse_episode_retire(mouse_event_episode(*provenance));
+	got_click = FALSE;		// ignore drag&release now
     }
 
     // Shift-Mouse click searches for the next occurrence of the word under
@@ -1280,32 +1178,6 @@ do_mouse_impl(
 	redraw_cmdline = TRUE;
 
     return moved;
-}
-
-    int
-do_mouse_with_event(oparg_T *oap, int c, int dir, long count, int fixindent,
-	mouse_event_T *event)
-{
-    int result;
-    mouse_event_T *saved_event = mouse_input_event;
-    mouse_link_T *saved_link = mouse_input_link;
-
-    mouse_event_ref(saved_event);
-    mouse_link_ref(saved_link);
-    mouse_event_ref(event);
-    mouse_input_set(event, event == NULL ? NULL : event->origin);
-    result = do_mouse_impl(oap, c, dir, count, fixindent, &event);
-    mouse_input_set(saved_event, saved_link);
-    mouse_event_unref(saved_event);
-    mouse_link_unref(saved_link);
-    mouse_event_unref(event);
-    return result;
-}
-
-    int
-do_mouse(oparg_T *oap, int c, int dir, long count, int fixindent)
-{
-    return do_mouse_with_event(oap, c, dir, count, fixindent, mouse_input_event);
 }
 
     void
@@ -2045,18 +1917,7 @@ stl_click_handler(win_T *wp, int mrow, int mcol, int which_button, int mods)
 				mrow, mcol, which_button, mods);
 }
 
-/*
- * Retire a resize owner while the dying window is still alive, before its
- * frame or address can be reused.  A newer owner in another window survives.
- */
-    void
-mouse_win_closed(win_T *wp)
-{
-    if (accepted_episode != NULL && accepted_episode->winid == wp->w_id)
-	mouse_episode_retire(accepted_episode);
-    if (dragwin == wp)
-	dragwin = NULL;
-}
+// dragwin is declared near the top of the file
 
 /*
  * Reset the window being dragged.  To be called when switching tab page.
@@ -2065,17 +1926,6 @@ mouse_win_closed(win_T *wp)
 reset_dragwin(void)
 {
     dragwin = NULL;
-    // A tab switch during a suspended Normal read retires the old tab drag.
-    // A press's own navigation and callbacks in resumed dispatch are live
-    // interactions: neither is a still-bound suspended read.
-    if ((in_tab_line || in_tabpanel) && vim_normal_continuation_active()
-	    && vim_input_request_is_waiting(&vim_cur_input_request))
-    {
-	got_click = FALSE;
-	mouse_episode_retire(accepted_episode);
-	in_tab_line = FALSE;
-	in_tabpanel = FALSE;
-    }
 }
 
 /*
@@ -2710,38 +2560,21 @@ nv_mousescroll(cmdarg_T *cap)
     void
 nv_mouse(cmdarg_T *cap)
 {
-    (void)do_mouse_with_event(cap->oap, cap->cmdchar, BACKWARD, cap->count1, 0,
-								cap->mouse_event);
+    (void)do_mouse(cap->oap, cap->cmdchar, BACKWARD, cap->count1, 0);
 }
 
 static int	held_button = MOUSE_RELEASE;
 
-    int
-mouse_has_click(void)
-{
-    return got_click;
-}
-
     void
 reset_held_button(void)
 {
-    mouse_episode_retire(accepted_episode);
     held_button = MOUSE_RELEASE;
-    got_click = FALSE;
 }
 
 /*
  * Check if typebuf 'tp' contains a terminal mouse code and returns the
  * modifiers found in typebuf in 'modifiers'.
  */
-    static int
-mouse_carrier_error(mouse_carrier_T *carrier, bool malformed)
-{
-    if (carrier != NULL)
-	carrier->malformed = malformed;
-    return -1;
-}
-
     int
 check_termcode_mouse(
     char_u	*tp,
@@ -2749,8 +2582,7 @@ check_termcode_mouse(
     char_u	*key_name,
     char_u	*modifiers_start,
     int		idx,
-    int		*modifiers,
-    mouse_carrier_T *carrier)
+    int		*modifiers)
 {
     int		j;
     char_u	*p;
@@ -2758,7 +2590,6 @@ check_termcode_mouse(
     || defined(FEAT_MOUSE_GPM) || defined(FEAT_SYSMOUSE)
     char_u	bytes[6];
     int		num_bytes;
-    int coordinate_bytes;
 #endif
     int		mouse_code = 0;	    // init for GCC
     int		is_click, is_drag;
@@ -2775,17 +2606,6 @@ check_termcode_mouse(
     struct timeval  mouse_time;		// time of current mouse click
     long	timediff;		// elapsed time in msec
 #endif
-    int packet_start = 0;
-
-    if (carrier != NULL)
-    {
-	carrier->packet_count = 0;
-	carrier->consumed = 0;
-	carrier->incomplete = 0;
-	carrier->survivor = -1;
-	carrier->complete = false;
-	carrier->malformed = false;
-    }
 
     is_click = is_drag = is_release = release_is_ambiguous = FALSE;
 
@@ -2833,7 +2653,6 @@ check_termcode_mouse(
 #  endif
 		)
 	    {
-		coordinate_bytes = 5;
 		num_bytes = get_bytes_from_buf(tp + *slen, bytes, 5);
 		if (num_bytes == -1)	// not enough coordinates
 		    return -1;
@@ -2846,7 +2665,6 @@ check_termcode_mouse(
 	    else
 # endif
 	    {
-		coordinate_bytes = 3;
 		num_bytes = get_bytes_from_buf(tp + *slen, bytes, 3);
 		if (num_bytes == -1)	// not enough coordinates
 		    return -1;
@@ -2855,10 +2673,6 @@ check_termcode_mouse(
 		mouse_row = bytes[2] - ' ' - 1;
 	    }
 	    *slen += num_bytes;
-	    mouse_carrier_packet(carrier, packet_start, *slen);
-	    packet_start = *slen;
-	    if (carrier != NULL)
-		carrier->incomplete = packet_start;
 
 	    // If the following bytes is also a mouse code and it has the same
 	    // code, dump this one and get the next.  This makes dragging a
@@ -2878,9 +2692,6 @@ check_termcode_mouse(
 			|| (tp[*slen + j + 3] != NUL
 			    && tp[*slen + j + 4] != NUL))
 # endif
-		    && (carrier == NULL || !carrier->barrier
-			|| get_bytes_from_buf(tp + *slen + j, bytes,
-						     coordinate_bytes) != -1)
 	       )
 		*slen += j;
 	    else
@@ -2920,7 +2731,7 @@ check_termcode_mouse(
 
 	mouse_code = getdigits(&p);
 	if (*p++ != ';')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	// when mouse reporting is SGR, add 32 to mouse code
 	if (key_name[0] == KS_SGR_MOUSE
@@ -2929,7 +2740,7 @@ check_termcode_mouse(
 
 	mouse_col = getdigits(&p) - 1;
 	if (*p++ != ';')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	mouse_row = getdigits(&p) - 1;
 
@@ -3036,10 +2847,10 @@ check_termcode_mouse(
 	p = tp + *slen;
 	mr = getdigits(&p);
 	if (*p++ != ',')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 	mc = getdigits(&p);
 	if (*p++ != '\r')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	mouse_col = mc - 1;
 	mouse_row = mr - 1;
@@ -3073,21 +2884,21 @@ check_termcode_mouse(
 	    case 'L': button = 1; break;
 	    case '-': break;
 	    case 'x': break; // ignore sequence
-	    default:  return mouse_carrier_error(carrier, p[-1] != NUL);
+	    default:  return -1; // Unknown Result
 	}
 	switch (*p++)
 	{
 	    case 'M': button |= 2; break;
 	    case '-': break;
 	    case 'x': break; // ignore sequence
-	    default:  return mouse_carrier_error(carrier, p[-1] != NUL);
+	    default:  return -1; // Unknown Result
 	}
 	switch (*p++)
 	{
 	    case 'R': button |= 4; break;
 	    case '-': break;
 	    case 'x': break; // ignore sequence
-	    default:  return mouse_carrier_error(carrier, p[-1] != NUL);
+	    default:  return -1; // Unknown Result
 	}
 	status = *p++;
 	for (val = 0, mult = 100, iter = 0; iter < 3; iter++,
@@ -3095,34 +2906,33 @@ check_termcode_mouse(
 	    if (*p >= '0' && *p <= '9')
 		val += (*p - '0') * mult;
 	    else
-		return mouse_carrier_error(carrier, *p != NUL);
+		return -1;
 	mouse_col = val;
 	for (val = 0, mult = 100, iter = 0; iter < 3; iter++,
 		mult /= 10, p++)
 	    if (*p >= '0' && *p <= '9')
 		val += (*p - '0') * mult;
 	    else
-		return mouse_carrier_error(carrier, *p != NUL);
+		return -1;
 	mouse_row = val;
 	switch (*p++)
 	{
 	    case 's': button |= 8; break;  // SHIFT key Pressed
 	    case '-': break;  // Not Pressed
 	    case 'x': break;  // Not Reporting
-	    default:  return mouse_carrier_error(carrier, p[-1] != NUL);
+	    default:  return -1; // Unknown Result
 	}
 	switch (*p++)
 	{
 	    case 'c': button |= 16; break;  // CTRL key Pressed
 	    case '-': break;  // Not Pressed
 	    case 'x': break;  // Not Reporting
-	    default:  return mouse_carrier_error(carrier, p[-1] != NUL);
+	    default:  return -1; // Unknown Result
 	}
 	if (*p++ != '\033')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 	if (*p++ != '\\')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
-	mouse_carrier_packet(carrier, 0, (int)(p - tp));
+	    return -1;
 	switch (status)
 	{
 	    case 'D': // Double Click
@@ -3167,7 +2977,7 @@ check_termcode_mouse(
 		if (button & 16)
 		    mouse_code |= MOUSE_CTRL;
 		break;
-	    default: return mouse_carrier_error(carrier, true);
+	    default: return -1; // Unknown Result
 	}
 
 	*slen += (p - (tp + *slen));
@@ -3230,17 +3040,17 @@ check_termcode_mouse(
 	// get event status
 	Pe = getdigits(&p);
 	if (*p++ != ';')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	// get button status
 	Pb = getdigits(&p);
 	if (*p++ != ';')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	// get row status
 	Pr = getdigits(&p);
 	if (*p++ != ';')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	// get column status
 	Pc = getdigits(&p);
@@ -3252,15 +3062,14 @@ check_termcode_mouse(
 	    (void)getdigits(&p);
 	}
 	if (*p++ != '&')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 	if (*p++ != 'w')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
-	mouse_carrier_packet(carrier, 0, (int)(p - tp));
+	    return -1;
 
 	mouse_code = 0;
 	switch (Pe)
 	{
-	    case  0: return mouse_carrier_error(carrier, true);
+	    case  0: return -1; // position request while unavailable
 	    case  1: // a response to a locator position request includes
 		     //	the status of all buttons
 		     Pb &= 7;   // mask off and ignore fourth button
@@ -3297,10 +3106,10 @@ check_termcode_mouse(
 	    case  7: mouse_code = MOUSE_RIGHT;
 		     is_release = TRUE;
 		     break;
-	    case  8: // fourth button down
-	    case  9: // fourth button up
-	    case 10: // mouse outside of filter rectangle
-	    default: return mouse_carrier_error(carrier, true);
+	    case  8: return -1; // fourth button down
+	    case  9: return -1; // fourth button up
+	    case 10: return -1; // mouse outside of filter rectangle
+	    default: return -1; // should never occur
 	}
 
 	mouse_col = Pc - 1;
@@ -3318,14 +3127,14 @@ check_termcode_mouse(
 
 	action = getdigits(&p);
 	if (*p++ != ';')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	mouse_row = getdigits(&p);
 	if (*p++ != ';')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 	mouse_col = getdigits(&p);
 	if (*p++ != ';')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	button = getdigits(&p);
 	mouse_code = 0;
@@ -3335,14 +3144,14 @@ check_termcode_mouse(
 	    case 4: mouse_code = MOUSE_LEFT; break;
 	    case 1: mouse_code = MOUSE_RIGHT; break;
 	    case 2: mouse_code = MOUSE_MIDDLE; break;
-	    default: return mouse_carrier_error(carrier, true);
+	    default: return -1;
 	}
 
 	switch (action)
 	{
 	    case 31: // Initial press
 		if (*p++ != ';')
-		    return mouse_carrier_error(carrier, p[-1] != NUL);
+		    return -1;
 
 		num_clicks = getdigits(&p); // Not used
 		break;
@@ -3357,25 +3166,15 @@ check_termcode_mouse(
 		break;
 
 	    default:
-		return mouse_carrier_error(carrier, true);
+		return -1;
 	}
 
 	if (*p++ != 't')
-	    return mouse_carrier_error(carrier, p[-1] != NUL);
+	    return -1;
 
 	*slen += (p - (tp + *slen));
     }
 #endif // FEAT_MOUSE_PTERM
-
-    if (carrier != NULL && carrier->packet_count == 0)
-	mouse_carrier_packet(carrier, 0, *slen);
-    if (carrier != NULL)
-    {
-	carrier->complete = true;
-	carrier->incomplete = -1;
-	carrier->coverage = carrier->consumed;
-	carrier->survivor = carrier->packet_count - 1;
-    }
 
     // Interpret the mouse code
     current_button = (mouse_code & MOUSE_CLICK_MASK);
@@ -3522,14 +3321,6 @@ check_termcode_mouse(
 	mouse_col = Columns - 1;
     if (mouse_row >= Rows)
 	mouse_row = Rows - 1;
-    if (carrier != NULL)
-    {
-	carrier->button = current_button;
-	carrier->is_click = is_click;
-	carrier->is_drag = is_drag;
-	carrier->is_release = is_release;
-	carrier->clicks = orig_num_clicks;
-    }
 
     return 0;
 }
