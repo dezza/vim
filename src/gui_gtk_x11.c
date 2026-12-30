@@ -26,6 +26,9 @@
  */
 
 #include "vim.h"
+#ifdef FEAT_GTK_DISPATCH
+# include "gui_gtk_host.h"
+#endif
 #ifdef USE_GRESOURCE
 # include "auto/gui_gtk_gresources.h"
 #endif
@@ -74,6 +77,102 @@ extern void bonobo_dock_item_set_behavior(BonoboDockItem *dock_item, BonoboDockI
 # endif
 # include <gtk/gtk.h>
 # include "gui_gtk_f.h"
+#endif
+#ifdef FEAT_GTK_DISPATCH
+
+    static void
+supply_response(gpointer widget UNUSED, int response, gpointer id)
+{
+    resolve_dialog(*(guint64 *)id, response);
+}
+
+    static void
+lost_dialog(GtkWidget *widget UNUSED, gpointer data)
+{
+    int *gone = data;
+
+    *gone = TRUE;
+    resolve_dialog(live_dialog, GTK_RESPONSE_NONE);
+}
+
+    int
+gtk3_await(gpointer dialog, int native)
+{
+    guint64 ticket;
+    gulong response, destroyed = 0;
+    int gone = FALSE;
+
+    if (!outer)
+        return native ? gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog))
+                      : gtk_dialog_run(GTK_DIALOG(dialog));
+    if (!entered || g_main_depth() != 1 || live_dialog)
+        return GTK_RESPONSE_CANCEL;
+
+    ticket = live_dialog = ++epoch;
+    settled = FALSE;
+    g_object_ref(dialog);
+    response = g_signal_connect(dialog, "response",
+                                      G_CALLBACK(supply_response), &ticket);
+    if (native)
+    {
+        gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(dialog), TRUE);
+        gtk_native_dialog_show(GTK_NATIVE_DIALOG(dialog));
+    }
+    else
+    {
+        destroyed = g_signal_connect(dialog, "destroy",
+                                            G_CALLBACK(lost_dialog), &gone);
+        gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+        gtk_widget_show(GTK_WIDGET(dialog));
+    }
+    await_response();
+    if (!gone)
+    {
+        g_signal_handler_disconnect(dialog, response);
+        if (destroyed)
+            g_signal_handler_disconnect(dialog, destroyed);
+        if (native)
+            gtk_native_dialog_hide(GTK_NATIVE_DIALOG(dialog));
+    }
+    g_object_unref(dialog);
+    if (closing)
+        preserve_window_loss();
+    return gone ? GTK_RESPONSE_NONE : result;
+}
+
+    static void
+post_focus(int active)
+{
+    int flags = active;
+#ifdef FEAT_GUI_DIALOG
+    if (active && gui.dialog_focus_pending > 0)
+    {
+        --gui.dialog_focus_pending;
+        flags |= 2;
+    }
+#endif
+    if (outer && !entered)
+        gui_host_post(apply_focus, GINT_TO_POINTER(flags));
+    else
+        apply_focus(GINT_TO_POINTER(flags), FALSE);
+}
+
+static int pending_width, pending_height;
+
+    static void
+resize_form(int width, int height)
+{
+    if (outer && !entered)
+    {
+        pending_width = width;
+        pending_height = height;
+        gui_host_input();
+        return;
+    }
+    gui_gtk_form_freeze(GTK_FORM(gui.formwin));
+    gui_resize_shell(width, height);
+    gui_gtk_form_thaw(GTK_FORM(gui.formwin));
+}
 #endif
 
 #ifdef HAVE_X11_SUNKEYSYM_H
@@ -814,10 +913,15 @@ scale_factor_event(GtkWidget *widget,
     if (gtk_socket_id != 0)
 	usable_height -= (gui.char_height - (gui.char_height/2)); // sic.
 
+#ifdef FEAT_GTK_DISPATCH
+    gui.force_redraw = 1;
+    resize_form(w, usable_height);
+#else
     gui_gtk_form_freeze(GTK_FORM(gui.formwin));
     gui.force_redraw = 1;
     gui_resize_shell(w, usable_height);
     gui_gtk_form_thaw(GTK_FORM(gui.formwin));
+#endif
 
 #  if defined(FEAT_IMAGE) && GTK_CHECK_VERSION(3,10,0)
     gui.scale = gtk_widget_get_scale_factor(widget);
@@ -1060,6 +1164,9 @@ focus_in_event(GtkWidget *widget,
 	       GdkEventFocus *event UNUSED,
 	       gpointer data UNUSED)
 {
+#ifdef FEAT_GTK_DISPATCH
+    post_focus(TRUE);
+#else
 #ifdef FEAT_GUI_DIALOG
     if (gui.dialog_focus_pending > 0)
     {
@@ -1071,6 +1178,7 @@ focus_in_event(GtkWidget *widget,
     else
 #endif
 	gui_focus_change(TRUE);
+#endif
 
     if (blink_state == BLINK_NONE)
 	gui_mch_start_blink();
@@ -1093,7 +1201,11 @@ focus_out_event(GtkWidget *widget UNUSED,
 	++gui.dialog_focus_pending;
 #endif
 
+#ifdef FEAT_GTK_DISPATCH
+    post_focus(FALSE);
+#else
     gui_focus_change(FALSE);
+#endif
 
     if (blink_state != BLINK_NONE)
 	gui_mch_stop_blink(TRUE);
@@ -1436,6 +1548,20 @@ selection_clear_event(GtkWidget		*widget UNUSED,
 #define RS_OK	1	// selection_received_cb() called and OK
 #define RS_FAIL	2	// selection_received_cb() called and failed
 static int received_selection = RS_NONE;
+#ifdef FEAT_GTK_DISPATCH
+
+    static void
+collect_selection(GtkWidget *widget UNUSED, GtkSelectionData *data,
+                    guint stamp UNUSED, gpointer payload)
+{
+    GtkSelectionData **pending = payload;
+
+    if (*pending == NULL)
+        *pending = gtk_selection_data_copy(data);
+    gui_host_input();
+}
+
+#endif
 
     static void
 selection_received_cb(GtkWidget		*widget UNUSED,
@@ -2896,7 +3022,11 @@ mainwin_state_event_cb(GtkWidget *widget UNUSED,
     if (event->new_window_state & GDK_WINDOW_STATE_FULLSCREEN)
 	// To redraw the text area when switching to fullscreen mode, we will
 	// reuse the `gui_focus_change` method.
+#ifdef FEAT_GTK_DISPATCH
+	post_focus(TRUE);
+#else
 	gui_focus_change(TRUE);
+#endif
     return FALSE;
 }
 
@@ -3073,7 +3203,19 @@ delete_event_cb(GtkWidget *widget UNUSED,
 		GdkEventAny *event UNUSED,
 		gpointer data UNUSED)
 {
+#ifdef FEAT_GTK_DISPATCH
+    if (outer)
+    {
+        close_request = TRUE;
+        if (live_dialog)
+            resolve_dialog(live_dialog, GTK_RESPONSE_CANCEL);
+        gui_host_input();
+    }
+    else
+        gui_shell_closed();
+#else
     gui_shell_closed();
+#endif
     return TRUE;
 }
 
@@ -4488,9 +4630,13 @@ form_configure_event(GtkWidget *widget UNUSED,
 		&& mch_pending_form_w - event->width < gui.char_width)
 	    use_width = mch_pending_form_w;
 #endif
+#ifdef FEAT_GTK_DISPATCH
+	resize_form(use_width, usable_height);
+#else
 	gui_gtk_form_freeze(GTK_FORM(gui.formwin));
 	gui_resize_shell(use_width, usable_height);
 	gui_gtk_form_thaw(GTK_FORM(gui.formwin));
+#endif
     }
 
     return TRUE;
@@ -4510,6 +4656,11 @@ mainwin_destroy_cb(GObject *object UNUSED, gpointer data UNUSED)
     gui.mainwin  = NULL;
     gui.drawarea = NULL;
 
+#ifdef FEAT_GTK_DISPATCH
+    if (outer && (!exiting || live_dialog))
+        window_lost(GTK_RESPONSE_CANCEL);
+    else
+#endif
     if (!exiting) // only do anything if the destroy was unexpected
     {
 	vim_strncpy(IObuff,
@@ -4847,8 +4998,10 @@ gui_mch_open(void)
      */
     g_signal_connect(G_OBJECT(gui.drawarea), "selection-clear-event",
 		     G_CALLBACK(selection_clear_event), NULL);
+#ifndef FEAT_GTK_DISPATCH
     g_signal_connect(G_OBJECT(gui.drawarea), "selection-received",
 		     G_CALLBACK(selection_received_cb), NULL);
+#endif
 
     g_signal_connect(G_OBJECT(gui.drawarea), "selection-get",
 		     G_CALLBACK(selection_get_cb), NULL);
@@ -4862,7 +5015,11 @@ gui_mch_open(void)
     void
 gui_mch_exit(int rc UNUSED)
 {
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_drain(TRUE);
+#else
     // Clean up, unless we don't want to invoke free().
+#endif
     if (gui.mainwin != NULL && !really_exiting)
 	gtk_widget_destroy(gui.mainwin);
 }
@@ -5263,7 +5420,11 @@ gui_mch_font_dialog(char_u *oldval)
 		GTK_FONT_SELECTION_DIALOG(dialog), DEFAULT_FONT);
 #endif
 
+#ifdef FEAT_GTK_DISPATCH
+    response = gtk3_await(dialog, FALSE);
+#else
     response = gtk_dialog_run(GTK_DIALOG(dialog));
+#endif
 
     if (response == GTK_RESPONSE_OK)
     {
@@ -6807,6 +6968,13 @@ gui_mch_draw_part_cursor(int w, int h, guicolor_T color)
     void
 gui_mch_update(void)
 {
+#ifdef FEAT_GTK_DISPATCH
+    if (outer)
+    {
+        host_update();
+        return;
+    }
+#endif
     int cnt = 0;	// prevent endless loop
     while (g_main_context_pending(NULL) && !vim_is_input_buf_full()
 	    && ++cnt < 100)
@@ -6829,6 +6997,9 @@ input_timer_cb(gpointer data)
 
     // Just inform the caller about the occurrence of it
     *timed_out = TRUE;
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_input();
+#endif
 
     return FALSE;		// don't happen again
 }
@@ -6839,8 +7010,12 @@ channel_poll_cb(gpointer data UNUSED)
 {
     // Using an event handler for a channel that may be disconnected does
     // not work, it hangs.  Instead poll for messages.
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_input();
+#else
     channel_handle_events(TRUE);
     parse_queued_messages();
+#endif
 
     return TRUE;		// repeat
 }
@@ -6861,12 +7036,20 @@ gui_mch_wait_for_chars(long wtime)
     int		focus;
     short_u	clip_state;
     guint	timer;
+#ifdef FEAT_GTK_DISPATCH
+    int		timed_out;
+#else
     static int	timed_out;
+#endif
     int		retval = FAIL;
 #ifdef FEAT_JOB_CHANNEL
     guint	channel_timer = 0;
 #endif
 
+#ifdef FEAT_GTK_DISPATCH
+    if (!outer || wtime == 0)
+        return FAIL;
+#endif
     timed_out = FALSE;
 
     // This timeout makes sure that we will return if no characters arrived in
@@ -6880,7 +7063,11 @@ gui_mch_wait_for_chars(long wtime)
 #ifdef FEAT_JOB_CHANNEL
     // If there is a channel with the keep_open flag we need to poll for input
     // on them.
+#ifdef FEAT_GTK_DISPATCH
+    if (channel_any_keep_open() || has_pending_job())
+#else
     if (channel_any_keep_open())
+#endif
 	channel_timer = timeout_add(20, channel_poll_cb, NULL);
 #endif
 
@@ -6888,6 +7075,15 @@ gui_mch_wait_for_chars(long wtime)
 
     do
     {
+#ifdef FEAT_GTK_DISPATCH
+        if (pending_width && !textlock)
+        {
+            int width = pending_width;
+
+            pending_width = 0;
+            resize_form(width, pending_height);
+        }
+#endif
 	// Stop or start blinking when focus changes
 	if (gui.in_focus != focus)
 	{
@@ -6918,7 +7114,19 @@ gui_mch_wait_for_chars(long wtime)
 	if (!input_available())
 	{
 	    clip_state = clip_star.state;
+#ifdef FEAT_GTK_DISPATCH
+            if (service_close())
+                goto theend;
+            park_editor(FALSE);
+            if (service_close())
+                goto theend;
+#ifdef FEAT_JOB_CHANNEL
+            if (channel_timer)
+                channel_handle_events(TRUE);
+#endif
+#else
 	    g_main_context_iteration(NULL, TRUE);
+#endif
 	    // Mouse handlers update the modeless selection, so force a flush here
 	    if (clip_star.state == SELECT_IN_PROGRESS || clip_star.state != clip_state)
 		gui_may_flush();
@@ -7262,6 +7470,56 @@ clip_mch_request_selection(Clipboard_T *cbd)
 {
     GdkAtom	target;
     unsigned	i;
+#ifdef FEAT_GTK_DISPATCH
+    gint64 deadline = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
+
+    if (!outer || !entered || g_main_depth() != 1)
+        return;
+    for (i = 0; i < N_SELECTION_TARGETS; ++i)
+    {
+        GtkSelectionData *pending = NULL;
+        GtkWidget *receiver;
+        gulong handler;
+
+        if (!clip_html && selection_targets[i].info == TARGET_HTML)
+            continue;
+        if (closing || close_request || g_get_monotonic_time() >= deadline)
+            return;
+        receiver = gtk_invisible_new_for_screen(
+                                        gtk_widget_get_screen(gui.drawarea));
+        gtk_widget_realize(receiver);
+        handler = g_signal_connect(receiver, "selection-received",
+                                         G_CALLBACK(collect_selection), &pending);
+        target = gdk_atom_intern(selection_targets[i].target, FALSE);
+        if (!gtk_selection_convert(receiver, cbd->gtk_sel_atom, target,
+                                                        GDK_CURRENT_TIME))
+        {
+            g_signal_handler_disconnect(receiver, handler);
+            gtk_widget_destroy(receiver);
+            continue;
+        }
+        while (!pending && !closing && !close_request)
+        {
+            gint64 left = deadline - g_get_monotonic_time();
+
+            if (left <= 0 || !gui_host_pause((int)((left + 999) / 1000)))
+                break;
+        }
+        g_signal_handler_disconnect(receiver, handler);
+        gtk_widget_destroy(receiver);
+        gdk_display_flush(gtk_widget_get_display(gui.drawarea));
+        if (pending == NULL)
+            return;
+        if (closing || close_request)
+        {
+            gtk_selection_data_free(pending);
+            return;
+        }
+        selection_received_cb(NULL, pending, GDK_CURRENT_TIME, NULL);
+        gtk_selection_data_free(pending);
+        if (received_selection != RS_FAIL)
+            return;
+#else
     time_t	start;
 
     for (i = 0; i < N_SELECTION_TARGETS; ++i)
@@ -7284,6 +7542,7 @@ clip_mch_request_selection(Clipboard_T *cbd)
 
 	if (received_selection != RS_FAIL)
 	    return;
+#endif
     }
 
     if (gui_mch_get_display())

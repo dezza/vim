@@ -1222,12 +1222,14 @@ LINKIT = @echo >/dev/null
 NONE_INSTALL = install_normal
 
 ### GTK GUI
+# Experimental Linux GTK3 host (GTK 3.20 or newer).
+#GTK3_HOST_DEFS = -DVIM_GTK_DISPATCH
 GTK_SRC		= gui.c gui_gtk.c gui_gtk_x11.c gui_gtk_f.c \
 			gui_beval.c $(GRESOURCE_SRC)
 GTK_OBJ		= objects/gui.o objects/gui_gtk.o objects/gui_gtk_x11.o \
 			objects/gui_gtk_f.o \
 			objects/gui_beval.o $(GRESOURCE_OBJ)
-GTK_DEFS	= -DFEAT_GUI_GTK $(NARROW_PROTO)
+GTK_DEFS	= $(GTK3_HOST_DEFS) -DFEAT_GUI_GTK $(NARROW_PROTO)
 GTK_IPATH	= $(GUI_INC_LOC)
 GTK_LIBS_DIR	= $(GUI_LIB_LOC)
 GTK_LIBS1	=
@@ -3420,7 +3422,7 @@ objects/gui_gtk_f.o: gui_gtk_f.c
 objects/gui_gtk_gresources.o: auto/gui_gtk_gresources.c
 	$(CCC_NF) $(PERL_CFLAGS) $(ALL_CFLAGS) -o $@ auto/gui_gtk_gresources.c
 
-objects/gui_gtk_x11.o: gui_gtk_x11.c
+objects/gui_gtk_x11.o: gui_gtk_x11.c gui_gtk_host.h gui_gtk_stack.h
 	$(CCC) -o $@ gui_gtk_x11.c
 
 objects/gui_gtk4.o: gui_gtk4.c gui_gtk_host.h gui_gtk_stack.h
