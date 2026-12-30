@@ -8093,6 +8093,10 @@ mch_libcall(
 	 * Catch a crash when calling the library function.  For example when
 	 * using a number where a string pointer is expected.
 	 */
+#  if defined(HAVE_SIGPROCMASK) && !defined(HAVE_SIGSETJMP)
+	sigset_t saved_mask;
+	int have_mask = sigprocmask(SIG_SETMASK, NULL, &saved_mask) == 0;
+#  endif
 	mch_startjmp();
 	if (SETJMP(lc_jump_env) != 0)
 	{
@@ -8101,6 +8105,11 @@ mch_libcall(
 	    dlerr = NULL;
 #  endif
 	    mch_didjmp();
+#  if defined(HAVE_SIGPROCMASK) && !defined(HAVE_SIGSETJMP)
+	    // A plain longjmp() bypasses the signal handler's normal return.
+	    if (have_mask)
+		sigprocmask(SIG_SETMASK, &saved_mask, NULL);
+#  endif
 	}
 	else
 # endif
