@@ -235,8 +235,7 @@ static GtkWidget *vbox;		// the main vertical box
 // Forward declarations for event callbacks
 static gboolean key_press_event(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer data);
 static void key_release_event(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer data);
-static void button_press_event(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data);
-static void button_release_event(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data);
+static gboolean button_event(GtkEventControllerLegacy *, GdkEvent *, gpointer data);
 static void motion_notify_event(GtkEventControllerMotion *controller, double x, double y, gpointer data);
 static void enter_notify_event(GtkEventControllerMotion *controller, double x, double y, gpointer data);
 static gboolean scroll_event(GtkEventControllerScroll *controller, double dx, double dy, gpointer data);
@@ -643,13 +642,9 @@ gui_mch_init(void)
     }
 
     {
-	GtkGesture *click = gtk_gesture_click_new();
-	gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0);
-	g_signal_connect(click, "pressed",
-			 G_CALLBACK(button_press_event), NULL);
-	g_signal_connect(click, "released",
-			 G_CALLBACK(button_release_event), NULL);
-	gtk_widget_add_controller(gui.drawarea, GTK_EVENT_CONTROLLER(click));
+	GtkEventController *buttons = gtk_event_controller_legacy_new();
+	g_signal_connect(buttons, "event", G_CALLBACK(button_event), NULL);
+	gtk_widget_add_controller(gui.drawarea, buttons);
     }
 
     {
@@ -1828,26 +1823,35 @@ modifiers_gdk2mouse(guint state)
 	| GDK_BUTTON3_MASK | GDK_BUTTON4_MASK | GDK_BUTTON5_MASK)
 
 // Track which mouse button is currently pressed for drag detection.
-// -1 means no button is pressed (MOUSE_LEFT is 0x00, so can't use 0).
+// Store the physical button, not its Vim encoding.  -1 means none.
 static int mouse_pressed_button = -1;
 
 static guint motion_repeat_timer = 0;
+
+    static void
+revoke_drag(void)
+{
+    if (mouse_pressed_button < 0)
+        return;
+    if (motion_repeat_timer)
+    {
+        timeout_remove(motion_repeat_timer);
+        motion_repeat_timer = 0;
+    }
+    mouse_pressed_button = -1;
+}
 static gboolean motion_repeat_offset = FALSE;
 static int mouse_press_x = -1, mouse_press_y = -1;
 
     static void
-button_press_event(GtkGestureClick *gesture, int n_press UNUSED,
-	double x, double y, gpointer data UNUSED)
+button_press_event(GdkEvent *event, double x, double y)
 {
     int button;
     int repeated_click = FALSE;
     int_u vim_modifiers;
     guint btn;
     GdkModifierType state;
-    GdkEvent *event;
 
-    event = gtk_event_controller_get_current_event(
-	    GTK_EVENT_CONTROLLER(gesture));
     state = gdk_event_get_modifier_state(event);
     btn = gdk_button_event_get_button(event);
 
@@ -1875,23 +1879,21 @@ button_press_event(GtkGestureClick *gesture, int n_press UNUSED,
     mouse_press_x = (int)x;
     mouse_press_y = (int)y;
 
-    mouse_pressed_button = button;
+    mouse_pressed_button = btn;
     vim_modifiers = modifiers_gdk2mouse(state);
     gui_send_mouse_event(button, (int)x, (int)y, repeated_click, vim_modifiers);
 }
 
     static void
-button_release_event(GtkGestureClick *gesture, int n_press UNUSED,
-	double x, double y, gpointer data UNUSED)
+button_release_event(GdkEvent *event, double x, double y)
 {
-    int vim_modifiers;
-    GdkModifierType state;
-    GdkEvent *event;
+    int vim_modifiers = modifiers_gdk2mouse(gdk_event_get_modifier_state(event));
+    int released = gdk_button_event_get_button(event);
 
-    event = gtk_event_controller_get_current_event(
-	    GTK_EVENT_CONTROLLER(gesture));
-    state = gdk_event_get_modifier_state(event);
-    vim_modifiers = modifiers_gdk2mouse(state);
+    if (released != mouse_pressed_button)
+    {
+        return;
+    }
 
     // If we are repeating motion events, then stop
     if (motion_repeat_timer != 0)
@@ -1902,6 +1904,32 @@ button_release_event(GtkGestureClick *gesture, int n_press UNUSED,
 
     mouse_pressed_button = -1;
     gui_send_mouse_event(MOUSE_RELEASE, (int)x, (int)y, FALSE, vim_modifiers);
+}
+
+// A click gesture may suppress a competing press or an unpaired release.
+    static gboolean
+button_event(GtkEventControllerLegacy *controller UNUSED, GdkEvent *event,
+        gpointer data UNUSED)
+{
+    GdkEventType kind = gdk_event_get_event_type(event);
+    GtkNative *native;
+    graphene_point_t from, to;
+    double x, y, dx, dy;
+
+    if (kind != GDK_BUTTON_PRESS && kind != GDK_BUTTON_RELEASE)
+        return FALSE;
+    native = gtk_widget_get_native(gui.drawarea);
+    if (!native || !gdk_event_get_position(event, &x, &y))
+        return FALSE;
+    gtk_native_get_surface_transform(native, &dx, &dy);
+    graphene_point_init(&from, x + dx, y + dy);
+    if (!gtk_widget_compute_point(GTK_WIDGET(native), gui.drawarea, &from, &to))
+        return FALSE;
+    if (kind == GDK_BUTTON_PRESS)
+        button_press_event(event, to.x, to.y);
+    else
+        button_release_event(event, to.x, to.y);
+    return FALSE;
 }
 
 static double prev_mouse_x = -1.0;
@@ -1956,14 +1984,7 @@ motion_notify_event(GtkEventControllerMotion *controller UNUSED,
     // otherwise moving the mouse would be taken for a drag.
     if (mouse_pressed_button >= 0 && event != NULL
 	    && !(gdk_event_get_modifier_state(event) & ANY_BUTTON_MASK))
-    {
-	if (motion_repeat_timer != 0)
-	{
-	    timeout_remove(motion_repeat_timer);
-	    motion_repeat_timer = 0;
-	}
-	mouse_pressed_button = -1;
-    }
+        revoke_drag();
 
     if (mouse_pressed_button >= 0)
     {
@@ -2092,6 +2113,7 @@ focus_out_event(GtkEventControllerFocus *controller UNUSED,
 {
     if (!gtk_window_is_active(GTK_WINDOW(gui.mainwin)))
     {
+	revoke_drag();
 	gui_focus_change(FALSE);
 	if (blink_state != BLINK_NONE)
 	    gui_mch_stop_blink(TRUE);
