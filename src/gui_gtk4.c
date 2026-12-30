@@ -101,6 +101,9 @@ static enum {
 // GTK4 main loop compatibility
 static int gtk4_main_loop_level = 0;
 static int gtk4_main_loop_quit = FALSE;
+#ifdef FEAT_GTK_DISPATCH
+# include "gui_gtk_host.h"
+#endif
 
 #ifdef USE_GRESOURCE
 # include "auto/gui_gtk_gresources.h"
@@ -235,8 +238,7 @@ static GtkWidget *vbox;		// the main vertical box
 // Forward declarations for event callbacks
 static gboolean key_press_event(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer data);
 static void key_release_event(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer data);
-static void button_press_event(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data);
-static void button_release_event(GtkGestureClick *gesture, int n_press, double x, double y, gpointer data);
+static gboolean button_event(GtkEventControllerLegacy *, GdkEvent *, gpointer data);
 static void motion_notify_event(GtkEventControllerMotion *controller, double x, double y, gpointer data);
 static void enter_notify_event(GtkEventControllerMotion *controller, double x, double y, gpointer data);
 static gboolean scroll_event(GtkEventControllerScroll *controller, double dx, double dy, gpointer data);
@@ -252,6 +254,39 @@ static void on_tab_reordered(GtkNotebook *notebook, gpointer *page, gint idx, gp
 static VimMenu *create_tabline_popup_menu(void);
 static void tabline_add_css(void);
 static void tabline_menu_press_event(GtkGestureClick *gesture, int n_press, double x, double y, GtkWidget *popover);
+#endif
+#ifdef FEAT_GTK_DISPATCH
+/*
+ * GtkWindow can disappear without a close request.  Detach custom popovers
+ * before their containers finalize, while the widgets still exist.
+ */
+    static void
+detach_popovers(GtkWidget *parent)
+{
+    GtkWidget *child, *next;
+
+    if (!parent)
+        return;
+    for (child = gtk_widget_get_first_child(parent); child; child = next)
+    {
+        next = gtk_widget_get_next_sibling(child);
+        if (GTK_IS_POPOVER(child))
+            gtk_widget_unparent(child);
+    }
+}
+
+    static void
+main_unrealize(GtkWidget *win UNUSED, gpointer data UNUSED)
+{
+    if (!exiting || live_dialog)
+    {
+        detach_popovers(gui.drawarea);
+#ifdef FEAT_GUI_TABLINE
+        detach_popovers(gui.tabline);
+#endif
+    }
+}
+
 #endif
 static void mainwin_destroy_cb(GObject *object, gpointer data);
 static gboolean delete_event_cb(GtkWindow *window, gpointer data);
@@ -525,6 +560,9 @@ gui_mch_init(void)
     // Create the main window.
     gui.mainwin = gtk_window_new();
     gtk_widget_set_name(gui.mainwin, "vim-main-window");
+#ifdef FEAT_GTK_DISPATCH
+    g_signal_connect(gui.mainwin, "unrealize", G_CALLBACK(main_unrealize), NULL);
+#endif
 
     // Create the PangoContext used for drawing all text.
     gui.text_context = gtk_widget_create_pango_context(gui.mainwin);
@@ -643,13 +681,9 @@ gui_mch_init(void)
     }
 
     {
-	GtkGesture *click = gtk_gesture_click_new();
-	gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0);
-	g_signal_connect(click, "pressed",
-			 G_CALLBACK(button_press_event), NULL);
-	g_signal_connect(click, "released",
-			 G_CALLBACK(button_release_event), NULL);
-	gtk_widget_add_controller(gui.drawarea, GTK_EVENT_CONTROLLER(click));
+	GtkEventController *buttons = gtk_event_controller_legacy_new();
+	g_signal_connect(buttons, "event", G_CALLBACK(button_event), NULL);
+	gtk_widget_add_controller(gui.drawarea, buttons);
     }
 
     {
@@ -818,6 +852,9 @@ gui_mch_open(void)
     void
 gui_mch_exit(int rc UNUSED)
 {
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_drain(TRUE);
+#endif
     if (gui.mainwin != NULL)
     {
 #ifdef FEAT_GUI_TABLINE
@@ -1120,18 +1157,65 @@ gui_mch_adjust_charheight(void)
     return OK;
 }
 
+#ifdef FEAT_GTK_DISPATCH
+// Only one chooser can suspend the editor.  Do not release its frame on
+// cancellation: GTK still owes us the finish callback.
+typedef struct
+{
+    gpointer result;
+    GError *error;
+    gboolean done;
+} choice_T;
+
+static GCancellable *choice_cancel;
+
+    static int
+start_choice(void)
+{
+    if (!entered || g_main_depth() != 1 || choice_cancel || live_dialog
+            || closing || exiting || close_request)
+        return FALSE;
+    choice_cancel = g_cancellable_new();
+    return TRUE;
+}
+
+    static void
+finish_choice(choice_T *choice, gpointer value)
+{
+    choice->result = value;
+    choice->done = TRUE;
+    schedule_editor();
+}
+
+    static void
+await_choice(choice_T *choice)
+{
+    while (!choice->done)
+        park_editor(TRUE);
+    await_dialog = FALSE;
+    g_clear_object(&choice_cancel);
+    if (closing)
+        preserve_window_loss();
+}
+#else
 typedef struct {
     PangoFontDescription    *result;
     gboolean		    done;
 } FontDialogData;
+#endif
 
     static void
 font_dialog_finish_cb(GObject *source, GAsyncResult *res, gpointer data)
 {
+#ifdef FEAT_GTK_DISPATCH
+    finish_choice(data, gtk_font_dialog_choose_font_finish(
+                    GTK_FONT_DIALOG(source), res, NULL));
+#else
     FontDialogData *fdd = (FontDialogData *)data;
     fdd->result = gtk_font_dialog_choose_font_finish(
 		    GTK_FONT_DIALOG(source), res, NULL);
     fdd->done = TRUE;
+#endif
 }
 
     static gboolean
@@ -1155,7 +1239,14 @@ gui_mch_font_dialog(char_u *oldval)
     GtkFontDialog	*dlg;
     PangoFontDescription *initial = NULL;
     char_u		*fontname = NULL;
+#ifdef FEAT_GTK_DISPATCH
+    choice_T		fdd = {0};
+
+    if (!start_choice())
+        return NULL;
+#else
     FontDialogData	fdd;
+#endif
 
     dlg = gtk_font_dialog_new();
     gtk_font_dialog_set_modal(dlg, TRUE);
@@ -1191,6 +1282,15 @@ gui_mch_font_dialog(char_u *oldval)
     else
 	initial = pango_font_description_from_string(DEFAULT_FONT);
 
+#ifdef FEAT_GTK_DISPATCH
+    gtk_font_dialog_choose_font(dlg, GTK_WINDOW(gui.mainwin),
+	    initial, choice_cancel, font_dialog_finish_cb, &fdd);
+
+    await_choice(&fdd);
+
+    if ((closing || close_request) && fdd.result)
+        g_clear_pointer(&fdd.result, pango_font_description_free);
+#else
     fdd.result = NULL;
     fdd.done = FALSE;
 
@@ -1200,6 +1300,7 @@ gui_mch_font_dialog(char_u *oldval)
     while (!fdd.done)
 	g_main_context_iteration(NULL, TRUE);
 
+#endif
     if (fdd.result != NULL)
     {
 	char *name = pango_font_description_to_string(fdd.result);
@@ -1828,26 +1929,35 @@ modifiers_gdk2mouse(guint state)
 	| GDK_BUTTON3_MASK | GDK_BUTTON4_MASK | GDK_BUTTON5_MASK)
 
 // Track which mouse button is currently pressed for drag detection.
-// -1 means no button is pressed (MOUSE_LEFT is 0x00, so can't use 0).
+// Store the physical button, not its Vim encoding.  -1 means none.
 static int mouse_pressed_button = -1;
 
 static guint motion_repeat_timer = 0;
+
+    static void
+revoke_drag(void)
+{
+    if (mouse_pressed_button < 0)
+        return;
+    if (motion_repeat_timer)
+    {
+        timeout_remove(motion_repeat_timer);
+        motion_repeat_timer = 0;
+    }
+    mouse_pressed_button = -1;
+}
 static gboolean motion_repeat_offset = FALSE;
 static int mouse_press_x = -1, mouse_press_y = -1;
 
     static void
-button_press_event(GtkGestureClick *gesture, int n_press UNUSED,
-	double x, double y, gpointer data UNUSED)
+button_press_event(GdkEvent *event, double x, double y)
 {
     int button;
     int repeated_click = FALSE;
     int_u vim_modifiers;
     guint btn;
     GdkModifierType state;
-    GdkEvent *event;
 
-    event = gtk_event_controller_get_current_event(
-	    GTK_EVENT_CONTROLLER(gesture));
     state = gdk_event_get_modifier_state(event);
     btn = gdk_button_event_get_button(event);
 
@@ -1875,23 +1985,21 @@ button_press_event(GtkGestureClick *gesture, int n_press UNUSED,
     mouse_press_x = (int)x;
     mouse_press_y = (int)y;
 
-    mouse_pressed_button = button;
+    mouse_pressed_button = btn;
     vim_modifiers = modifiers_gdk2mouse(state);
     gui_send_mouse_event(button, (int)x, (int)y, repeated_click, vim_modifiers);
 }
 
     static void
-button_release_event(GtkGestureClick *gesture, int n_press UNUSED,
-	double x, double y, gpointer data UNUSED)
+button_release_event(GdkEvent *event, double x, double y)
 {
-    int vim_modifiers;
-    GdkModifierType state;
-    GdkEvent *event;
+    int vim_modifiers = modifiers_gdk2mouse(gdk_event_get_modifier_state(event));
+    int released = gdk_button_event_get_button(event);
 
-    event = gtk_event_controller_get_current_event(
-	    GTK_EVENT_CONTROLLER(gesture));
-    state = gdk_event_get_modifier_state(event);
-    vim_modifiers = modifiers_gdk2mouse(state);
+    if (released != mouse_pressed_button)
+    {
+        return;
+    }
 
     // If we are repeating motion events, then stop
     if (motion_repeat_timer != 0)
@@ -1902,6 +2010,32 @@ button_release_event(GtkGestureClick *gesture, int n_press UNUSED,
 
     mouse_pressed_button = -1;
     gui_send_mouse_event(MOUSE_RELEASE, (int)x, (int)y, FALSE, vim_modifiers);
+}
+
+// A click gesture may suppress a competing press or an unpaired release.
+    static gboolean
+button_event(GtkEventControllerLegacy *controller UNUSED, GdkEvent *event,
+        gpointer data UNUSED)
+{
+    GdkEventType kind = gdk_event_get_event_type(event);
+    GtkNative *native;
+    graphene_point_t from, to;
+    double x, y, dx, dy;
+
+    if (kind != GDK_BUTTON_PRESS && kind != GDK_BUTTON_RELEASE)
+        return FALSE;
+    native = gtk_widget_get_native(gui.drawarea);
+    if (!native || !gdk_event_get_position(event, &x, &y))
+        return FALSE;
+    gtk_native_get_surface_transform(native, &dx, &dy);
+    graphene_point_init(&from, x + dx, y + dy);
+    if (!gtk_widget_compute_point(GTK_WIDGET(native), gui.drawarea, &from, &to))
+        return FALSE;
+    if (kind == GDK_BUTTON_PRESS)
+        button_press_event(event, to.x, to.y);
+    else
+        button_release_event(event, to.x, to.y);
+    return FALSE;
 }
 
 static double prev_mouse_x = -1.0;
@@ -1956,14 +2090,7 @@ motion_notify_event(GtkEventControllerMotion *controller UNUSED,
     // otherwise moving the mouse would be taken for a drag.
     if (mouse_pressed_button >= 0 && event != NULL
 	    && !(gdk_event_get_modifier_state(event) & ANY_BUTTON_MASK))
-    {
-	if (motion_repeat_timer != 0)
-	{
-	    timeout_remove(motion_repeat_timer);
-	    motion_repeat_timer = 0;
-	}
-	mouse_pressed_button = -1;
-    }
+        revoke_drag();
 
     if (mouse_pressed_button >= 0)
     {
@@ -2074,13 +2201,28 @@ scroll_event(GtkEventControllerScroll *controller UNUSED,
     return TRUE;
 }
 
+#ifdef FEAT_GTK_DISPATCH
+    static void
+publish_focus(int active)
+{
+    if (!outer)
+        gui_focus_change(active);
+    else
+        gui_host_post(apply_focus, GINT_TO_POINTER(active | (live_dialog ? 2 : 0)));
+}
+#endif
+
     static void
 focus_in_event(GtkEventControllerFocus *controller UNUSED,
 	gpointer data UNUSED)
 {
     if (gtk_window_is_active(GTK_WINDOW(gui.mainwin)))
     {
+#ifdef FEAT_GTK_DISPATCH
+	publish_focus(TRUE);
+#else
 	gui_focus_change(TRUE);
+#endif
 	if (blink_state == BLINK_NONE)
 	    gui_mch_start_blink();
     }
@@ -2092,7 +2234,12 @@ focus_out_event(GtkEventControllerFocus *controller UNUSED,
 {
     if (!gtk_window_is_active(GTK_WINDOW(gui.mainwin)))
     {
+	revoke_drag();
+#ifdef FEAT_GTK_DISPATCH
+	publish_focus(FALSE);
+#else
 	gui_focus_change(FALSE);
+#endif
 	if (blink_state != BLINK_NONE)
 	    gui_mch_stop_blink(TRUE);
     }
@@ -2487,14 +2634,31 @@ mainwin_destroy_cb(GObject *object UNUSED, gpointer data UNUSED)
 {
     gui.mainwin = NULL;
     gui.drawarea = NULL;
+#ifdef FEAT_GTK_DISPATCH
+    if (choice_cancel)
+        g_cancellable_cancel(choice_cancel);
+    if (outer && (!exiting || live_dialog))
+    {
+        revoke_drag();
+        window_lost(0);
+    }
+#else
     if (!exiting)
 	gui_shell_closed();
+#endif
 }
 
     static gboolean
 delete_event_cb(GtkWindow *window UNUSED, gpointer data UNUSED)
 {
+#ifdef FEAT_GTK_DISPATCH
+    close_request = TRUE;
+    if (choice_cancel)
+        g_cancellable_cancel(choice_cancel);
+    gui_host_input();
+#else
     gui_shell_closed();
+#endif
     return TRUE;
 }
 
@@ -2510,17 +2674,24 @@ input_timer_cb(gpointer data)
     int *timed_out = (int *)data;
 
     *timed_out = TRUE;
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_input();
+#endif
     return FALSE;	// don't call me again
 }
 
     void
 gui_mch_update(void)
 {
+#ifdef FEAT_GTK_DISPATCH
+    host_update();
+#else
     int cnt = 0;
 
     while (g_main_context_pending(NULL) && !vim_is_input_buf_full()
 								&& ++cnt < 100)
 	g_main_context_iteration(NULL, TRUE);
+#endif
 }
 
 #ifdef FEAT_JOB_CHANNEL
@@ -2529,9 +2700,31 @@ channel_poll_cb(gpointer data UNUSED)
 {
     // Using an event handler for a channel that may be disconnected does
     // not work, it hangs.  Instead poll for messages.
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_input();
+#else
     channel_handle_events(TRUE);
     parse_queued_messages();
+#endif
     return TRUE; // Keep repeating
+}
+#endif
+#ifdef FEAT_GTK_DISPATCH
+
+static int pending_width;
+static int pending_height;
+
+    void
+gui_host_size(int width, int height)
+{
+    if (!outer)
+    {
+        gui_resize_shell(width, height);
+        return;
+    }
+    pending_width = width;
+    pending_height = height;
+    gui_host_input();
 }
 #endif
 
@@ -2540,12 +2733,20 @@ gui_mch_wait_for_chars(long wtime)
 {
     int		focus;
     guint	timer;
+#ifdef FEAT_GTK_DISPATCH
+    int		timed_out;
+#else
     static int	timed_out;
+#endif
     int		retval = FAIL;
 #ifdef FEAT_JOB_CHANNEL
     guint	channel_timer = 0;
 #endif
 
+#ifdef FEAT_GTK_DISPATCH
+    if (outer == NULL || wtime == 0)
+        return FAIL;
+#endif
     timed_out = FALSE;
 
     if (wtime >= 0)
@@ -2557,7 +2758,11 @@ gui_mch_wait_for_chars(long wtime)
 #ifdef FEAT_JOB_CHANNEL
     // If there is a channel with the keep_open flag we need to poll for input
     // on them.
+#ifdef FEAT_GTK_DISPATCH
+    if (channel_any_keep_open() || has_pending_job())
+#else
     if (channel_any_keep_open())
+#endif
 	channel_timer = timeout_add(20, channel_poll_cb, NULL);
 #endif
 
@@ -2565,6 +2770,16 @@ gui_mch_wait_for_chars(long wtime)
 
     do
     {
+#ifdef FEAT_GTK_DISPATCH
+        if (pending_width && !closing && !textlock)
+        {
+            int width = pending_width;
+
+            pending_width = 0;
+            gui_resize_shell(width, pending_height);
+        }
+
+#endif
 	// Stop or start blinking when focus changes
 	if (gui.in_focus != focus)
 	{
@@ -2586,6 +2801,20 @@ gui_mch_wait_for_chars(long wtime)
 # endif
 #endif
 
+#ifdef FEAT_GTK_DISPATCH
+        if (service_close())
+        {
+            goto theend;
+        }
+#ifndef MESSAGE_QUEUE
+        if (!textlock)
+            gui_host_drain(FALSE);
+#endif
+#ifdef FEAT_JOB_CHANNEL
+        if (!channel_timer && has_pending_job())
+            channel_timer = timeout_add(20, channel_poll_cb, NULL);
+#endif
+#endif
 	if (gui.mainwin == NULL)
 	    goto theend;
 
@@ -2600,8 +2829,22 @@ gui_mch_wait_for_chars(long wtime)
 	if (!input_available())
 	{
 	    ++gtk4_main_loop_level;
+#ifdef FEAT_GTK_DISPATCH
+            park_editor(FALSE);
+
+	    --gtk4_main_loop_level;
+            if (service_close())
+            {
+                goto theend;
+            }
+#ifdef FEAT_JOB_CHANNEL
+            if (channel_timer)
+                channel_handle_events(TRUE);
+#endif
+#else
 	    g_main_context_iteration(NULL, TRUE);
 	    --gtk4_main_loop_level;
+#endif
 	}
 
 	if (input_available())
@@ -3560,6 +3803,351 @@ gtk4_get_clipboard(Clipboard_T *cbd, GdkContentProvider **provider)
     }
 }
 
+#ifdef FEAT_GTK_DISPATCH
+// One synchronous editor call can be waiting.  The native callbacks only
+// receive a ticket, never a pointer into a retired editor frame.
+typedef struct
+{
+    GCancellable *cancel;
+    GOutputStream *output;
+    char *mime;
+    gssize size;
+    int done;
+    GdkClipboard *source;
+} clip_read_T;
+
+static clip_read_T *pending_clip;
+static gsize clip_ticket;
+
+    static gpointer
+clip_resize(gpointer data, gsize size)
+{
+    if (size > 16 * 1024 * 1024)
+        return NULL;
+    return g_try_realloc(data, size);
+}
+
+    static void
+clip_bytes_cb(GObject *stream, GAsyncResult *result, gpointer ticket)
+{
+    gssize size = g_output_stream_splice_finish(G_OUTPUT_STREAM(stream),
+                                                result, NULL);
+
+    if (pending_clip == NULL || GPOINTER_TO_SIZE(ticket) != clip_ticket)
+        return;
+    pending_clip->size = size;
+    pending_clip->done = TRUE;
+    gui_host_input();
+}
+
+    static void
+clip_read_cb(GObject *cb, GAsyncResult *result, gpointer ticket)
+{
+    const char *mime;
+    GInputStream *stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(cb),
+                                                     result, &mime, NULL);
+
+    if (pending_clip == NULL || GPOINTER_TO_SIZE(ticket) != clip_ticket)
+    {
+        g_clear_object(&stream);
+        return;
+    }
+    if (stream == NULL)
+    {
+        pending_clip->done = TRUE;
+        gui_host_input();
+        return;
+    }
+
+    pending_clip->mime = g_strdup(mime);
+    pending_clip->output = g_memory_output_stream_new(NULL, 0,
+                                                       clip_resize, g_free);
+    g_output_stream_splice_async(pending_clip->output, stream,
+            G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE
+            | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+            G_PRIORITY_HIGH, pending_clip->cancel, clip_bytes_cb, ticket);
+    g_object_unref(stream);
+}
+
+# include <xcb/xcb.h>
+# include <glib-unix.h>
+
+// An external X selection gets its own requestor.  Disconnecting it
+// retires an unfinished INCR transfer without waiting for the owner.
+typedef struct
+{
+    xcb_connection_t *conn;
+    xcb_window_t window;
+    xcb_atom_t selection, target, incr;
+    const char **mime;
+    int incremental;
+    guint watch;
+    clip_read_T *op;
+} xread_T;
+
+    static xcb_atom_t
+selection_atom(xcb_connection_t *conn, const char *name)
+{
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(conn,
+            xcb_intern_atom(conn, 0, strlen(name), name), NULL);
+    xcb_atom_t atom = r ? r->atom : XCB_NONE;
+
+    free(r);
+    return atom;
+}
+
+    static int
+selection_next(xread_T *x)
+{
+    if (!*x->mime)
+        return FALSE;
+    x->target = selection_atom(x->conn, *x->mime);
+    if (!x->target)
+        return FALSE;
+    xcb_convert_selection(x->conn, x->window, x->selection, x->target,
+            XCB_ATOM_PRIMARY, XCB_CURRENT_TIME);
+    return xcb_flush(x->conn) > 0;
+}
+
+    static int
+selection_chunk(xread_T *x)
+{
+    const int limit = 16 * 1024 * 1024;
+    xcb_get_property_reply_t *r = xcb_get_property_reply(x->conn,
+            xcb_get_property(x->conn, 1, x->window, XCB_ATOM_PRIMARY,
+                XCB_GET_PROPERTY_TYPE_ANY, 0, limit / 4), NULL);
+    int status = -1;
+
+    if (!r || r->bytes_after)
+        goto out;
+    if (!x->incremental && r->type == x->incr && r->format == 32)
+    {
+        x->incremental = TRUE;
+        status = 0;
+    }
+    else if (r->type == x->target && r->format == 8)
+    {
+        int n = xcb_get_property_value_length(r);
+        GOutputStream *out = x->op->output;
+        gsize used = g_memory_output_stream_get_data_size(
+                G_MEMORY_OUTPUT_STREAM(out));
+
+        if (n < 0 || (gsize)n > (gsize)limit - used || (n && !g_output_stream_write_all(
+                        out, xcb_get_property_value(r), n, NULL, NULL, NULL)))
+            goto out;
+        status = !x->incremental || n == 0;
+    }
+out:
+    free(r);
+    return status;
+}
+
+    static gboolean
+selection_ready(gint fd UNUSED, GIOCondition events, gpointer data)
+{
+    xread_T *x = data;
+    xcb_generic_event_t *ev;
+    int status = events & (G_IO_HUP | G_IO_ERR) ? -1 : 0;
+
+    while (!status && (ev = xcb_poll_for_event(x->conn)) != NULL)
+    {
+        int kind = ev->response_type & 0x7f;
+
+        if (kind == 0)
+            status = -1;
+        else if (!x->incremental && kind == XCB_SELECTION_NOTIFY)
+        {
+            xcb_selection_notify_event_t *n = (void *)ev;
+
+            if (n->requestor == x->window && n->selection == x->selection
+                    && n->target == x->target)
+            {
+                if (n->property == XCB_ATOM_PRIMARY)
+                    status = selection_chunk(x);
+                else
+                {
+                    ++x->mime;
+                    if (!selection_next(x))
+                        status = -1;
+                }
+            }
+        }
+        else if (x->incremental && kind == XCB_PROPERTY_NOTIFY)
+        {
+            xcb_property_notify_event_t *p = (void *)ev;
+
+            if (p->window == x->window && p->atom == XCB_ATOM_PRIMARY
+                    && p->state == XCB_PROPERTY_NEW_VALUE)
+                status = selection_chunk(x);
+        }
+        free(ev);
+    }
+    if (!status && !xcb_connection_has_error(x->conn))
+        return G_SOURCE_CONTINUE;
+    if (status > 0)
+    {
+        x->op->mime = g_strdup(*x->mime);
+        x->op->size = g_memory_output_stream_get_data_size(
+                G_MEMORY_OUTPUT_STREAM(x->op->output));
+    }
+    x->watch = 0;
+    x->op->done = TRUE;
+    gui_host_input();
+    return G_SOURCE_REMOVE;
+}
+
+    static void
+selection_start(xread_T *x, clip_read_T *op, GdkDisplay *display,
+        int plus, const char **mime)
+{
+    uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    int screen;
+
+    x->conn = xcb_connect(gdk_display_get_name(display), &screen);
+    if (xcb_connection_has_error(x->conn))
+        return;
+    xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(x->conn));
+
+    while (screen-- > 0 && it.rem)
+        xcb_screen_next(&it);
+    if (!it.rem)
+        return;
+    // A new connection can immediately reuse its predecessor's XID base.
+    // Allocate just one resource, cycling through the client bits.
+    const xcb_setup_t *setup = xcb_get_setup(x->conn);
+    static uint32_t serial;
+    uint32_t id_mask = setup->resource_id_mask;
+
+    serial += id_mask & -id_mask;
+    x->window = setup->resource_id_base | (serial & id_mask);
+    xcb_create_window(x->conn, XCB_COPY_FROM_PARENT, x->window, it.data->root,
+            0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, it.data->root_visual,
+            XCB_CW_EVENT_MASK, &mask);
+    x->selection = plus ? selection_atom(x->conn, "CLIPBOARD") : XCB_ATOM_PRIMARY;
+    x->incr = selection_atom(x->conn, "INCR");
+    x->mime = mime;
+    x->op = op;
+    if (!x->selection || !x->incr || !selection_next(x))
+        return;
+    op->output = g_memory_output_stream_new(NULL, 0, clip_resize, g_free);
+    x->watch = g_unix_fd_add(xcb_get_file_descriptor(x->conn),
+            G_IO_IN | G_IO_ERR | G_IO_HUP, selection_ready, x);
+}
+
+/*
+ * Request the selection from the clipboard.
+ */
+    void
+clip_mch_request_selection(Clipboard_T *cbd)
+{
+    static const char *mimes_no_html[] = {
+	VIMENC_MIMETYPE_NAME,
+	VIM_MIMETYPE_NAME,
+	"text/plain;charset=utf-8",
+	"text/plain",
+	NULL
+    };
+
+    GdkClipboard *clipboard;
+    xread_T x = {0};
+    const char *mimes_x[7] = { VIMENC_MIMETYPE_NAME, VIM_MIMETYPE_NAME };
+    int target = 2;
+    clip_read_T read_op = {NULL, NULL, NULL, -1, FALSE, NULL};
+    gint64 deadline;
+
+    if (!entered || g_main_depth() != 1 || pending_clip != NULL
+            || closing || exiting || close_request)
+        return;
+    clipboard = gtk4_get_clipboard(cbd, NULL);
+    if (clipboard == NULL)
+        return;
+
+    pending_clip = &read_op;
+    read_op.cancel = g_cancellable_new();
+    deadline = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
+    GdkDisplay *display = gdk_clipboard_get_display(clipboard);
+
+    if (G_OBJECT_TYPE(display) == g_type_from_name("GdkX11Display")
+            && !gdk_clipboard_is_local(clipboard))
+    {
+        if (clip_html)
+            mimes_x[target++] = "text/html";
+        mimes_x[target++] = "UTF8_STRING";
+        mimes_x[target++] = "text/plain;charset=utf-8";
+        mimes_x[target] = "text/plain";
+        selection_start(&x, &read_op, display, cbd == &clip_plus, mimes_x);
+        if (!x.watch)
+            read_op.done = TRUE;
+    }
+    else
+    {
+        if (!gdk_clipboard_is_local(clipboard))
+            read_op.source = clipboard;
+        ++clip_ticket;
+        gdk_clipboard_read_async(clipboard,
+            clip_html ? supported_mimes : mimes_no_html,
+            G_PRIORITY_HIGH, read_op.cancel, clip_read_cb,
+            GSIZE_TO_POINTER(clip_ticket));
+    }
+
+    while (!read_op.done && !closing && !close_request
+            && !g_cancellable_is_cancelled(read_op.cancel))
+    {
+        gint64 left = deadline - g_get_monotonic_time();
+
+        if (left <= 0 || !gui_host_pause((int)((left + 999) / 1000)))
+            break;
+    }
+
+    if (!read_op.done)
+    {
+        g_cancellable_cancel(read_op.cancel);
+        // A cancelled splice closes asynchronously.  Allow its completion
+        // to retire the pipe, but never block indefinitely on a provider.
+        if (!x.conn && read_op.output)
+        {
+            deadline = g_get_monotonic_time() + 50 * G_TIME_SPAN_MILLISECOND;
+            while (!read_op.done && !closing && !close_request)
+            {
+                gint64 left = deadline - g_get_monotonic_time();
+
+                if (left <= 0 || !gui_host_pause((int)((left + 999) / 1000)))
+                    break;
+            }
+        }
+    }
+    pending_clip = NULL;
+    if (x.conn)
+    {
+        if (x.watch)
+            g_source_remove(x.watch);
+        xcb_disconnect(x.conn);
+    }
+    if (!g_cancellable_is_cancelled(read_op.cancel)
+            && read_op.size >= 0 && read_op.size <= INT_MAX
+            && !closing && !close_request)
+    {
+        long len = (long)read_op.size;
+        char_u *final = g_memory_output_stream_get_data(
+                                    G_MEMORY_OUTPUT_STREAM(read_op.output));
+        char_u *tofree = NULL;
+        int motion_type = MAUTO;
+
+        if (len == 0)
+            final = (char_u *)"";
+        if (clip_convert_data(&final, &len, &motion_type,
+                    STRCMP(read_op.mime, VIM_MIMETYPE_NAME) == 0,
+                    STRCMP(read_op.mime, VIMENC_MIMETYPE_NAME) == 0,
+                    &tofree) == OK)
+            clip_yank_selection(motion_type, final, len, cbd);
+        vim_free(tofree);
+    }
+    g_clear_object(&read_op.output);
+    g_free(read_op.mime);
+    g_object_unref(read_op.cancel);
+}
+
+#else
 /*
  * Callback for gdk_clipboard_read_async().
  */
@@ -3630,6 +4218,7 @@ clip_mch_request_selection(Clipboard_T *cbd)
     }
 }
 
+#endif
 static int in_clipboard_set = FALSE;
 
 /*
@@ -3641,16 +4230,42 @@ clip_mch_set_selection(Clipboard_T *cbd UNUSED)
 {
 }
 
+#ifdef FEAT_GTK_DISPATCH
+    static void
+apply_clip_loss(void *data, int cancel)
+{
+    Clipboard_T *cbd = data;
+    GdkClipboard *clipboard;
+
+    if (cancel || closing || !gui.mainwin)
+        return;
+    clipboard = gtk4_get_clipboard(cbd, NULL);
+    if (clipboard && !gdk_clipboard_is_local(clipboard))
+        clip_lose_selection(cbd);
+}
+#endif
+
     static void
 clipboard_changed_cb(GdkClipboard *clipboard, gpointer user_data)
 {
     Clipboard_T *cbd = (Clipboard_T *)user_data;
 
+#ifdef FEAT_GTK_DISPATCH
+    if (pending_clip && pending_clip->source == clipboard)
+    {
+        g_cancellable_cancel(pending_clip->cancel);
+        gui_host_input();
+    }
+#endif
     if (in_clipboard_set)
 	return;
     if (gdk_clipboard_is_local(clipboard))
 	return;
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_post(apply_clip_loss, cbd);
+#else
     clip_lose_selection(cbd);
+#endif
 }
 
 /*
@@ -3704,6 +4319,9 @@ gtk_main_level(void)
 gtk_main_quit(void)
 {
     gtk4_main_loop_quit = TRUE;
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_input();
+#endif
 }
 
 #if defined(FEAT_MOUSESHAPE)
@@ -4290,6 +4908,13 @@ gui_gtk4_calculate_bleed(int width, int height)
  * ============================================================
  */
 
+#ifdef FEAT_GTK_DISPATCH
+    static void
+file_dialog_open_cb(GObject *source, GAsyncResult *res, gpointer data)
+{
+    finish_choice(data, gtk_file_dialog_open_finish(
+                    GTK_FILE_DIALOG(source), res, NULL));
+#else
 /*
  * Blocking helper: run a GtkFileDialog and wait for result.
  */
@@ -4305,24 +4930,35 @@ file_dialog_open_cb(GObject *source, GAsyncResult *res, gpointer data)
     fdd->result = gtk_file_dialog_open_finish(
 		    GTK_FILE_DIALOG(source), res, NULL);
     fdd->done = TRUE;
+#endif
 }
 
     static void
 file_dialog_save_cb(GObject *source, GAsyncResult *res, gpointer data)
 {
+#ifdef FEAT_GTK_DISPATCH
+    finish_choice(data, gtk_file_dialog_save_finish(
+                    GTK_FILE_DIALOG(source), res, NULL));
+#else
     FileDialogData *fdd = (FileDialogData *)data;
     fdd->result = gtk_file_dialog_save_finish(
 		    GTK_FILE_DIALOG(source), res, NULL);
     fdd->done = TRUE;
+#endif
 }
 
     static void
 file_dialog_folder_cb(GObject *source, GAsyncResult *res, gpointer data)
 {
+#ifdef FEAT_GTK_DISPATCH
+    finish_choice(data, gtk_file_dialog_select_folder_finish(
+                    GTK_FILE_DIALOG(source), res, NULL));
+#else
     FileDialogData *fdd = (FileDialogData *)data;
     fdd->result = gtk_file_dialog_select_folder_finish(
 		    GTK_FILE_DIALOG(source), res, NULL);
     fdd->done = TRUE;
+#endif
 }
 
     char_u *
@@ -4334,11 +4970,19 @@ gui_mch_browse(int saving,
 	char_u *filter)
 {
     GtkFileDialog   *dlg;
+#ifdef FEAT_GTK_DISPATCH
+    choice_T        fdd = {0};
+#else
     FileDialogData  fdd;
+#endif
     char_u	    dirbuf[MAXPATHL];
     char_u	    *result = NULL;
     GListStore	    *filters;
 
+#ifdef FEAT_GTK_DISPATCH
+    if (!start_choice())
+        return NULL;
+#endif
     title = CONVERT_TO_UTF8(title);
 
     if (initdir == NULL || *initdir == NUL)
@@ -4410,6 +5054,19 @@ gui_mch_browse(int saving,
     if (saving && dflt != NULL && *dflt != NUL)
 	gtk_file_dialog_set_initial_name(dlg, (const char *)dflt);
 
+#ifdef FEAT_GTK_DISPATCH
+    if (saving)
+	gtk_file_dialog_save(dlg, GTK_WINDOW(gui.mainwin), choice_cancel,
+		file_dialog_save_cb, &fdd);
+    else
+	gtk_file_dialog_open(dlg, GTK_WINDOW(gui.mainwin), choice_cancel,
+		file_dialog_open_cb, &fdd);
+
+    await_choice(&fdd);
+
+    if (closing || close_request)
+        g_clear_object(&fdd.result);
+#else
     fdd.result = NULL;
     fdd.done = FALSE;
 
@@ -4423,6 +5080,7 @@ gui_mch_browse(int saving,
     while (!fdd.done)
 	g_main_context_iteration(NULL, TRUE);
 
+#endif
     if (fdd.result != NULL)
     {
 	char *path = g_file_get_path(fdd.result);
@@ -4444,9 +5102,17 @@ gui_mch_browse(int saving,
 gui_mch_browsedir(char_u *title, char_u *initdir)
 {
     GtkFileDialog	*dlg;
+#ifdef FEAT_GTK_DISPATCH
+    choice_T        fdd = {0};
+    char_u		*result = NULL;
+
+    if (!start_choice())
+        return NULL;
+#else
     FileDialogData	fdd;
     char_u		*result = NULL;
 
+#endif
     title = CONVERT_TO_UTF8(title);
     gui_mch_mousehide(FALSE);
 
@@ -4462,6 +5128,15 @@ gui_mch_browsedir(char_u *title, char_u *initdir)
 	g_object_unref(dir);
     }
 
+#ifdef FEAT_GTK_DISPATCH
+    gtk_file_dialog_select_folder(dlg, GTK_WINDOW(gui.mainwin), choice_cancel,
+	    file_dialog_folder_cb, &fdd);
+
+    await_choice(&fdd);
+
+    if (closing || close_request)
+        g_clear_object(&fdd.result);
+#else
     fdd.result = NULL;
     fdd.done = FALSE;
 
@@ -4471,6 +5146,7 @@ gui_mch_browsedir(char_u *title, char_u *initdir)
     while (!fdd.done)
 	g_main_context_iteration(NULL, TRUE);
 
+#endif
     if (fdd.result != NULL)
     {
 	char *path = g_file_get_path(fdd.result);
@@ -4564,6 +5240,10 @@ dialog_type_to_icon(int type)
 // Data associated with each button in the dialog
 typedef struct
 {
+#ifdef FEAT_GTK_DISPATCH
+    GtkWidget   *target;
+    guint64     id;
+#endif
     int		but_idx;
     int		*response;
     gboolean	*done;
@@ -4579,8 +5259,16 @@ typedef struct
     static void
 dialog_button_clicked_cb(GtkButton *button UNUSED, DialogButtonState *state)
 {
+#ifdef FEAT_GTK_DISPATCH
+    if (settled || state->id != live_dialog)
+        return;
     *state->response = state->but_idx;
     *state->done = TRUE;
+    resolve_dialog(state->id, state->but_idx + 1);
+#else
+    *state->response = state->but_idx;
+    *state->done = TRUE;
+#endif
 }
 
     static gboolean
@@ -4594,6 +5282,9 @@ dialog_key_pressed_cb(
     if (keyval == GDK_KEY_Escape)
     {
 	*dstate->done = TRUE;
+#ifdef FEAT_GTK_DISPATCH
+        resolve_dialog(live_dialog, 0);
+#endif
 	return TRUE;
     }
 
@@ -4606,7 +5297,12 @@ dialog_key_pressed_cb(
 dialog_close_request_cb(GtkWindow *win UNUSED, gboolean *win_closed)
 {
     *win_closed = TRUE;
+#ifdef FEAT_GTK_DISPATCH
+    resolve_dialog(live_dialog, 0);
+    return TRUE;
+#else
     return FALSE;
+#endif
 }
 
     int
@@ -4635,6 +5331,15 @@ gui_mch_dialog(
     gboolean		done = FALSE;
     gboolean		win_closed = FALSE;
     DialogState		state;
+#ifdef FEAT_GTK_DISPATCH
+    int                 count = 0;
+
+    if (live_dialog || !entered)
+        g_error("dialog without editor lease");
+    live_dialog = ++epoch;
+    settled = FALSE;
+    result = 0;
+#endif
 
     utf8_title = CONVERT_TO_UTF8(title);
     if (utf8_title != NULL)
@@ -4644,7 +5349,12 @@ gui_mch_dialog(
     gtk_window_set_transient_for(win, GTK_WINDOW(gui.mainwin));
     gtk_window_set_modal(win, TRUE);
     gtk_window_set_default_size(win, 300, -1);
+#ifdef FEAT_GTK_DISPATCH
+    // Keep the child valid while the editor unwinds the parent loss.
+    gtk_window_set_destroy_with_parent(win, FALSE);
+#else
     gtk_window_set_destroy_with_parent(win, TRUE);
+#endif
     g_signal_connect(win, "close-request",
 	    G_CALLBACK(dialog_close_request_cb), &win_closed);
 
@@ -4747,7 +5457,12 @@ gui_mch_dialog(
 
 	buttons_arr = split_button_string(buttons, &n_buttons, &tofree);
 
+#ifdef FEAT_GTK_DISPATCH
+	count = n_buttons;
+        but_states = g_malloc0_n(n_buttons, sizeof(DialogButtonState));
+#else
 	but_states = g_malloc_n(n_buttons, sizeof(DialogButtonState));
+#endif
 
 	for (int i = 0; i < n_buttons; i++)
 	{
@@ -4765,7 +5480,13 @@ gui_mch_dialog(
 	    gtk_box_append(GTK_BOX(but_box), but);
 	    CONVERT_TO_UTF8_FREE(but_label);
 
+#ifdef FEAT_GTK_DISPATCH
+	    but_state->target = but;
+            but_state->id = live_dialog;
+            but_state->but_idx = i;
+#else
 	    but_state->but_idx = i;
+#endif
 	    but_state->response = &response;
 	    but_state->done = &done;
 
@@ -4777,12 +5498,28 @@ gui_mch_dialog(
 
     gtk_window_present(win);
 
+#ifdef FEAT_GTK_DISPATCH
+    // Keep all targets alive until handlers have retired.
+    await_response();
+    g_signal_handlers_disconnect_by_data(win, &win_closed);
+    g_signal_handlers_disconnect_by_data(key_controller, &state);
+    for (int j = 0; j < count; ++j)
+        if (but_states[j].target)
+            g_signal_handlers_disconnect_by_data(but_states[j].target,
+                    &but_states[j]);
+    response = result - 1;
+
+    if (done || win_closed || closing)
+    {
+	if (textfield != NULL && !win_closed)
+#else
     while (!done && !win_closed)
 	g_main_context_iteration(NULL, TRUE);
 
     if (done)
     {
 	if (textfield != NULL)
+#endif
 	{
 	    // Get the text the user entered
 	    char_u *text;
@@ -4799,6 +5536,10 @@ gui_mch_dialog(
     g_free(tofree);
 
     // Vim buttons are indexed starting from one.
+#ifdef FEAT_GTK_DISPATCH
+    if (closing)
+        preserve_window_loss();
+#endif
     return response == -1 ? 0 : response + 1;
 }
 
@@ -4830,6 +5571,37 @@ typedef struct
 
 static SharedFindReplace find_widgets = {0};
 static SharedFindReplace repl_widgets = {0};
+#ifdef FEAT_GTK_DISPATCH
+
+typedef struct
+{
+    int flags;
+    char *find;
+    char *replace;
+    int down;
+} replace_T;
+
+    static void
+apply_replace(void *data, int cancel)
+{
+    replace_T *r = data;
+
+    if (!cancel)
+    {
+        char_u *find_text = (char_u *)r->find;
+        char_u *repl_text = (char_u *)r->replace;
+
+        repl_text = CONVERT_FROM_UTF8(repl_text);
+        find_text = CONVERT_FROM_UTF8(find_text);
+        gui_do_findrepl(r->flags, find_text, repl_text, r->down);
+        CONVERT_FROM_UTF8_FREE(repl_text);
+        CONVERT_FROM_UTF8_FREE(find_text);
+    }
+    g_free(r->find);
+    g_free(r->replace);
+    g_free(r);
+}
+#endif
 
     static void
 find_replace_cb(GtkWidget *widget UNUSED, gpointer data)
@@ -4863,11 +5635,21 @@ find_replace_cb(GtkWidget *widget UNUSED, gpointer data)
     if (gtk_check_button_get_active(GTK_CHECK_BUTTON(sfr->mcase)))
 	flags |= FRD_MATCH_CASE;
 
+#ifdef FEAT_GTK_DISPATCH
+    replace_T *r = g_new(replace_T, 1);
+
+    r->flags = flags;
+    r->down = direction_down;
+    r->find = g_strdup((char *)find_text);
+    r->replace = g_strdup((char *)repl_text);
+    gui_host_post(apply_replace, r);
+#else
     repl_text = CONVERT_FROM_UTF8(repl_text);
     find_text = CONVERT_FROM_UTF8(find_text);
     gui_do_findrepl(flags, find_text, repl_text, direction_down);
     CONVERT_FROM_UTF8_FREE(repl_text);
     CONVERT_FROM_UTF8_FREE(find_text);
+#endif
 }
 
     static void
@@ -5161,6 +5943,14 @@ static GtkPrintSetup *print_setup = NULL;
 static GFile *print_file;
 
     static void
+#ifdef FEAT_GTK_DISPATCH
+print_dialog_cb(GObject *source, GAsyncResult *result, gpointer data)
+{
+    choice_T *choice = data;
+
+    finish_choice(choice, gtk_print_dialog_setup_finish(
+                GTK_PRINT_DIALOG(source), result, &choice->error));
+#else
 print_dialog_cb(GtkPrintDialog *dialog, GAsyncResult *result, gboolean *done)
 {
     GError *error = NULL;
@@ -5172,6 +5962,7 @@ print_dialog_cb(GtkPrintDialog *dialog, GAsyncResult *result, gboolean *done)
 	g_error_free(error);
     }
     *done = TRUE;
+#endif
 }
 
 /*
@@ -5185,10 +5976,20 @@ gui_gtk4_print_dialog(
 	double		*page_width,
 	double		*page_height)
 {
+#ifdef FEAT_GTK_DISPATCH
+    GtkPrintDialog  *dialog;
+    choice_T        choice = {0};
+    char_u	    *temp;
+
+    if (!start_choice())
+        return NULL;
+    dialog = gtk_print_dialog_new();
+#else
     GtkPrintDialog  *dialog = gtk_print_dialog_new();
     gboolean	    done = FALSE;
     char_u	    *temp;
 
+#endif
     gtk_print_dialog_set_title(dialog, (const char *)jobname);
     gtk_print_dialog_set_modal(dialog, TRUE);
 
@@ -5249,6 +6050,20 @@ gui_gtk4_print_dialog(
     gtk_print_dialog_set_print_settings(dialog, print_settings);
     gtk_print_dialog_set_page_setup(dialog, page_setup);
 
+#ifdef FEAT_GTK_DISPATCH
+    gtk_print_dialog_setup(dialog, GTK_WINDOW(gui.mainwin), choice_cancel,
+            print_dialog_cb, &choice);
+    await_choice(&choice);
+    print_setup = choice.result;
+    if (closing || close_request)
+        g_clear_pointer(&print_setup, gtk_print_setup_unref);
+
+    if (print_setup == NULL)
+    {
+        if (choice.error && !closing && !close_request)
+            semsg(_(e_print_error_str), choice.error->message);
+        g_clear_error(&choice.error);
+#else
     gtk_print_dialog_setup(dialog, GTK_WINDOW(gui.mainwin), NULL,
 	    (GAsyncReadyCallback)print_dialog_cb, &done);
 
@@ -5257,6 +6072,7 @@ gui_gtk4_print_dialog(
 
     if (print_setup == NULL)
     {
+#endif
 	g_object_unref(dialog);
 	g_clear_pointer(&print_setup, gtk_print_setup_unref);
 

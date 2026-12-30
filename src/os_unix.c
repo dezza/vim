@@ -773,6 +773,17 @@ check_stack_growth(char *p)
 
 #if defined(HAVE_STACK_LIMIT)
 static char *stack_limit = NULL;
+#ifdef FEAT_GTK_DISPATCH
+    void
+gui_host_bound(char *limit)
+{
+    static char *original;
+
+    if (limit != NULL)
+        original = stack_limit;
+    stack_limit = limit == NULL ? original : limit;
+}
+#endif
 
 # if defined(_THREAD_SAFE) && defined(HAVE_PTHREAD_NP_H)
 #  include <pthread.h>
@@ -3730,6 +3741,9 @@ mch_exit(int r)
     free_all_mem();
 #endif
 
+#ifdef FEAT_GTK_DISPATCH
+    gui_host_finish();
+#endif
     exit(r);
 }
 
@@ -4534,6 +4548,11 @@ wait4pid(pid_t child, waitstatus *status)
 	wait_pid = waitpid(child, status, WNOHANG);
 	if (wait_pid == 0)
 	{
+#ifdef FEAT_GTK_DISPATCH
+	    // A GUI child may need a selection from this Vim to finish.
+	    if (gui.in_use)
+		gui_mch_update();
+#endif
 	    // Wait for 1 to 10 msec before trying again.
 	    mch_delay(delay_msec, MCH_DELAY_IGNOREINPUT | MCH_DELAY_SETTMODE);
 	    if (++delay_msec > 10)
@@ -5596,6 +5615,9 @@ mch_call_shell_fork(
 # if defined(FEAT_XCLIPBOARD) && defined(FEAT_X11)
 		    // Handle any X events, e.g. serving the clipboard.
 		    clip_update();
+# elif defined(FEAT_GTK_DISPATCH)
+		    if (gui.in_use)
+			gui_mch_update();
 # endif
 # ifdef FEAT_WAYLAND
 		    // Handle Wayland events such as sending data as the source
@@ -5666,6 +5688,9 @@ finished:
 #  if defined(FEAT_XCLIPBOARD) && defined(FEAT_X11)
 		    // Handle any X events, e.g. serving the clipboard.
 		    clip_update();
+#  elif defined(FEAT_GTK_DISPATCH)
+		    if (gui.in_use)
+			gui_mch_update();
 #  endif
 #  ifdef FEAT_WAYLAND
 		    // Handle Wayland events such as sending data as the source
@@ -8093,6 +8118,10 @@ mch_libcall(
 	 * Catch a crash when calling the library function.  For example when
 	 * using a number where a string pointer is expected.
 	 */
+#  if defined(HAVE_SIGPROCMASK) && !defined(HAVE_SIGSETJMP)
+	sigset_t saved_mask;
+	int have_mask = sigprocmask(SIG_SETMASK, NULL, &saved_mask) == 0;
+#  endif
 	mch_startjmp();
 	if (SETJMP(lc_jump_env) != 0)
 	{
@@ -8101,6 +8130,11 @@ mch_libcall(
 	    dlerr = NULL;
 #  endif
 	    mch_didjmp();
+#  if defined(HAVE_SIGPROCMASK) && !defined(HAVE_SIGSETJMP)
+	    // A plain longjmp() bypasses the signal handler's normal return.
+	    if (have_mask)
+		sigprocmask(SIG_SETMASK, &saved_mask, NULL);
+#  endif
 	}
 	else
 # endif

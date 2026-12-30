@@ -408,6 +408,13 @@
 # define FEAT_MBYTE_IME
 #endif
 
+// Opt-in experiment: keep all other builds on their original event loop.
+#if defined(VIM_GTK_DISPATCH) && defined(FEAT_GUI_GTK) && defined(FEAT_HUGE) \
+        && defined(__linux__) && defined(__GLIBC__) && defined(__x86_64__) \
+        && (defined(USE_GTK4) || defined(USE_GTK3))
+# define FEAT_GTK_DISPATCH
+#endif
+
 // Use iconv() when it's available.
 #if (defined(HAVE_ICONV_H) && defined(HAVE_ICONV)) || defined(DYNAMIC_ICONV)
 # define USE_ICONV

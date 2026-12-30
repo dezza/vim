@@ -6456,6 +6456,9 @@ handle_csi(
 	}
 	else
 	{
+	    if (kitty_protocol_state != KKPS_ENABLED
+				       && kitty_protocol_state != KKPS_DISABLED)
+		check_map_kitty_esc();
 	    kitty_protocol_state = KKPS_ENABLED;
 
 	    // Reset seenModifyOtherKeys just in case some key combination has
@@ -8558,7 +8561,11 @@ swap_tcap(void)
     {
 	tcap_entry_T *bt = find_first_tcap(DEFAULT_TERM, ks->code);
 	if (bt != NULL)
+	{
 	    bt->bt_string = ks->buf[mode];
+	    // Force the associated t_XX option to be updated
+	    free_one_termoption((char_u *)&term_strings[bt->bt_entry]);
+	}
     }
 
     curr_mode = mode;

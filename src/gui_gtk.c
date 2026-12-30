@@ -35,6 +35,9 @@
 
 #ifdef FEAT_GUI_GTK
 # include "gui_gtk_f.h"
+#ifdef FEAT_GTK_DISPATCH
+extern int gtk3_await(gpointer, int);
+#endif
 #endif
 
 // GTK defines MAX and MIN, but some system header files as well.  Undefine
@@ -1312,9 +1315,17 @@ gui_mch_browse(int saving,
 
     gui.browse_fname = NULL;
 # if GTK_CHECK_VERSION(3,20,0)
+#ifdef FEAT_GTK_DISPATCH
+    if (gtk3_await(fc, TRUE) == GTK_RESPONSE_ACCEPT)
+#else
     if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(fc)) == GTK_RESPONSE_ACCEPT)
+#endif
 # else
+#ifdef FEAT_GTK_DISPATCH
+    if (gtk3_await(fc, FALSE) == GTK_RESPONSE_ACCEPT)
+#else
     if (gtk_dialog_run(GTK_DIALOG(fc)) == GTK_RESPONSE_ACCEPT)
+#endif
 # endif
     {
 	char *filename;
@@ -1390,7 +1401,11 @@ gui_mch_browsedir(
 						      (const gchar *)dirbuf);
 
     // Run the dialog.
+#ifdef FEAT_GTK_DISPATCH
+    if (gtk3_await(dirdlg, FALSE) == GTK_RESPONSE_ACCEPT)
+#else
     if (gtk_dialog_run(GTK_DIALOG(dirdlg)) == GTK_RESPONSE_ACCEPT)
+#endif
 	dirname = (char_u *)gtk_file_chooser_get_filename(
 						    GTK_FILE_CHOOSER(dirdlg));
     gtk_widget_destroy(dirdlg);
@@ -2345,7 +2360,11 @@ gui_mch_dialog(int	type,	    // type of dialog
     // Show the mouse pointer if it's currently hidden.
     gui_mch_mousehide(FALSE);
 
+#ifdef FEAT_GTK_DISPATCH
+    response = gtk3_await(dialog, FALSE);
+#else
     response = gtk_dialog_run(GTK_DIALOG(dialog));
+#endif
 
     // GTK_RESPONSE_NONE means the dialog was programmatically destroyed.
     if (response != GTK_RESPONSE_NONE)

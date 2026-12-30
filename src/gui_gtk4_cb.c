@@ -103,6 +103,21 @@ vim_content_provider_write_mime_type_done (
     g_object_unref (task);
 }
 
+#ifdef FEAT_GTK_DISPATCH
+typedef struct
+{
+    GTask *task;
+    GOutputStream *stream;
+    char *mime;
+} export_T;
+
+    static void
+write_selection(GTask *task, GOutputStream *stream, const char *mime_type)
+{
+    VimContentProvider *self = g_task_get_source_object(task);
+    int io_priority = g_task_get_priority(task);
+    GCancellable *cancellable = g_task_get_cancellable(task);
+#else
     static void
 vim_content_provider_write_mime_type_async(
 	GdkContentProvider  *cp,
@@ -114,18 +129,24 @@ vim_content_provider_write_mime_type_async(
 	void		    *udata)
 {
     VimContentProvider	*self = VIM_CONTENT_PROVIDER(cp);
+#endif
     Clipboard_T		*cbd = self->cbd;
     int			motion_type;
     long_u		length;
     char_u		*string;
     int			offset = 0;
     bool		is_vim, is_vimenc;
+#ifdef FEAT_GTK_DISPATCH
+    gboolean		have_mime = FALSE;
+
+#else
     GTask		*task;
     gboolean		have_mime = FALSE;
 
     task = g_task_new (self, cancellable, callback, udata);
     g_task_set_priority (task, io_priority);
     g_task_set_source_tag (task, vim_content_provider_write_mime_type_async);
+#endif
 
     if (STRCMP(mime_type, "text/html") == 0 && !clip_html)
     {
@@ -190,6 +211,53 @@ vim_content_provider_write_mime_type_async(
 	    (GAsyncReadyCallback)vim_content_provider_write_mime_type_done, task);
 }
 
+#ifdef FEAT_GTK_DISPATCH
+    static void
+apply_export(void *data, int cancel)
+{
+    export_T *e = data;
+    VimContentProvider *self = g_task_get_source_object(e->task);
+
+    if (cancel || !self->cbd->owned)
+    {
+        g_task_return_new_error(e->task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                "selection no longer available");
+        g_object_unref(e->task);
+    }
+    else if (g_task_return_error_if_cancelled(e->task))
+        g_object_unref(e->task);
+    else
+        write_selection(e->task, e->stream, e->mime);
+    g_object_unref(e->stream);
+    g_free(e->mime);
+    g_free(e);
+}
+
+    static void
+vim_content_provider_write_mime_type_async(
+	GdkContentProvider  *cp,
+	const char	    *mime_type,
+	GOutputStream	    *stream,
+	int		    io_priority,
+	GCancellable	    *cancellable,
+	GAsyncReadyCallback callback,
+	void		    *udata)
+{
+    VimContentProvider	*self = VIM_CONTENT_PROVIDER(cp);
+    export_T *e = g_new(export_T, 1);
+    GTask *task;
+
+    task = g_task_new (self, cancellable, callback, udata);
+    g_task_set_priority (task, io_priority);
+    g_task_set_source_tag (task, vim_content_provider_write_mime_type_async);
+
+    e->task = task;
+    e->stream = g_object_ref(stream);
+    e->mime = g_strdup(mime_type);
+    gui_host_transfer(apply_export, e);
+}
+
+#endif
     static gboolean
 vim_content_provider_write_mime_type_finish(
 	GdkContentProvider  *cp UNUSED,

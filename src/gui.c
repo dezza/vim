@@ -174,6 +174,12 @@ gui_start(char_u *arg UNUSED)
 
     vim_free(old_term);
 
+#ifdef FEAT_GTK_DISPATCH
+    if (gui.in_use)
+    {
+        gui_host_attach();
+    }
+#endif
     // If the GUI started successfully, trigger the GUIEnter event, otherwise
     // the GUIFailed event.
     gui_mch_update();

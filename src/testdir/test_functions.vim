@@ -3460,6 +3460,42 @@ func Test_getchar_cursor_position()
   call StopVimInTerminal(buf)
 endfunc
 
+" Returning from a protected libcall() must not leave the signal blocked.
+func Test_libcall_signal_mask()
+  CheckLinux
+  CheckFeature libcall
+  CheckNotAsan
+  if !filereadable('/proc/self/status')
+    throw 'Skipped: cannot read the signal mask'
+  endif
+  let libc_works = 0
+  silent! let libc_works = libcallnr('', 'abs', -7) == 7
+  if !libc_works
+    throw 'Skipped: cannot resolve C library functions'
+  endif
+
+  " Isolate the signal from the test runner.  SIGFPE is 8 on Linux.
+  let after =<< trim END
+    func Mask()
+      return filter(readfile('/proc/self/status'), 'v:val =~# "^SigBlk:"')[0]
+    endfunc
+    let before = Mask()
+    let v:errmsg = ''
+    silent! call libcallnr('', 'raise', 8)
+    call writefile([before, Mask(), v:errmsg], 'Xsignal')
+    qall!
+  END
+  try
+    call RunVim([], after, '-n -es')
+    let [before, after_mask, err] = readfile('Xsignal')
+    call assert_match('E364:', err)
+    call assert_equal(before, after_mask)
+  finally
+    call delete('Xsignal')
+  endtry
+endfunc
+
+
 func Test_libcall_libcallnr()
   CheckFeature libcall
 

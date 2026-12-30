@@ -38,6 +38,25 @@ typedef GdkEvent GdkEventKey;
 # endif
 #endif
 
+#ifdef FEAT_GTK_DISPATCH
+void gui_host_transfer(void (*)(void *, int), void *);
+void gui_host_attach(void);
+void gui_host_finish(void);
+void gui_host_input(void);
+void gui_host_boundary(void);
+void gui_host_breakcheck(void);
+int gui_host_pause(int);
+void gui_host_post(void (*)(void *, int), void *);
+void gui_host_drain(int);
+# ifdef FEAT_JOB_CHANNEL
+void gui_host_cancel_io(void);
+void gui_host_service_io(void);
+# endif
+# ifdef USE_GTK4
+void gui_host_size(int, int);
+# endif
+#endif
+
 #ifdef FEAT_GUI_HAIKU
 # include "gui_haiku.h"
 #endif

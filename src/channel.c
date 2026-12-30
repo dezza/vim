@@ -455,14 +455,43 @@ messageFromServerX11(XtPointer clientData,
 
 # ifdef FEAT_GUI_GTK
 #  if GTK_CHECK_VERSION(3,0,0)
+#   ifdef FEAT_GTK_DISPATCH
+typedef struct
+{
+    int fd;
+    guint id;
+} ready_part_T;
+
+static GQueue ready_parts;
+
+    static int
+source_matches(ready_part_T *r)
+{
+    ch_part_T part;
+    channel_T *channel = channel_fd2channel(r->fd, &part);
+
+    return channel && channel->ch_part[part].ch_inputHandler == (int)r->id;
+}
+#   endif
+
     static gboolean
 messageFromServerGtk3(GIOChannel *unused1 UNUSED,
 		  GIOCondition unused2 UNUSED,
 		  gpointer clientData)
 {
+#   ifdef FEAT_GTK_DISPATCH
+    ready_part_T *r = g_new(ready_part_T, 1);
+
+    r->id = g_source_get_id(g_main_current_source());
+    r->fd = GPOINTER_TO_INT(clientData);
+    g_queue_push_tail(&ready_parts, r);
+    gui_host_input();
+    return G_SOURCE_REMOVE;
+#   else
     channel_read_fd(GPOINTER_TO_INT(clientData));
     return TRUE; // Return FALSE instead in case the event source is to
 		 // be removed after this function returns.
+#   endif
 }
 #  else
     static void
@@ -575,7 +604,15 @@ channel_gui_unregister_one(channel_T *channel UNUSED, ch_part_T part UNUSED)
     {
 	ch_log(channel, "Unregistering part %s", ch_part_names[part]);
 #   if GTK_CHECK_VERSION(3,0,0)
-	g_source_remove(channel->ch_part[part].ch_inputHandler);
+#    ifdef FEAT_GTK_DISPATCH
+        if (g_main_context_find_source_by_id(NULL,
+                    channel->ch_part[part].ch_inputHandler))
+        {
+#    endif
+	    g_source_remove(channel->ch_part[part].ch_inputHandler);
+#    ifdef FEAT_GTK_DISPATCH
+        }
+#    endif
 #   else
 	gdk_input_remove(channel->ch_part[part].ch_inputHandler);
 #   endif
@@ -593,6 +630,44 @@ channel_gui_unregister(channel_T *channel)
     for (part = PART_SOCK; part < PART_IN; ++part)
 	channel_gui_unregister_one(channel, part);
 }
+
+# ifdef FEAT_GTK_DISPATCH
+    void
+gui_host_cancel_io(void)
+{
+    channel_T *channel;
+
+    FOR_ALL_CHANNELS(channel)
+        channel_close(channel, FALSE);
+    g_queue_clear_full(&ready_parts, g_free);
+}
+
+    void
+gui_host_service_io(void)
+{
+    unsigned n = g_queue_get_length(&ready_parts);
+
+    while (n--)
+    {
+        ready_part_T *r = g_queue_pop_head(&ready_parts);
+        ch_part_T part;
+        channel_T *channel;
+
+        if (!r)
+            break;
+        if (source_matches(r))
+        {
+            channel = channel_fd2channel(r->fd, &part);
+            channel->ch_part[part].ch_inputHandler = 0;
+            channel_read_fd(r->fd);
+            channel = channel_fd2channel(r->fd, &part);
+            if (channel)
+                channel_gui_register_one(channel, part);
+        }
+        g_free(r);
+    }
+}
+# endif
 
 #endif  // FEAT_GUI
 
@@ -1846,6 +1921,75 @@ channel_listen_unix(
     return channel;
 }
 
+#ifdef FEAT_GTK_DISPATCH
+# include <glib-unix.h>
+typedef struct
+{
+    int channel;
+    int fd;
+    guint source;
+} output_T;
+
+static GSList *writers;
+
+    static gboolean
+output_ready(gint fd UNUSED, GIOCondition events UNUSED, gpointer data)
+{
+    output_T *w = data;
+    w->source = 0;
+    gui_host_input();
+    return G_SOURCE_REMOVE;
+}
+
+    static void
+output_cancel(channel_T *ch)
+{
+    for (GSList *p = writers; p != NULL; p = p->next)
+    {
+        output_T *w = p->data;
+
+        if (w->channel != ch->ch_id)
+            continue;
+        if (w->source)
+            g_source_remove(w->source);
+        writers = g_slist_delete_link(writers, p);
+        g_free(w);
+        return;
+    }
+}
+
+    static void
+output_watch(channel_T *ch)
+{
+    output_T *w;
+
+    output_cancel(ch);
+    if (!gui.in_use || !ch->ch_part[PART_SOCK].ch_writeque.wq_next)
+        return;
+    w = g_new(output_T, 1);
+    w->channel = ch->ch_id;
+    w->fd = ch->ch_part[PART_SOCK].ch_fd;
+    w->source = g_unix_fd_add(w->fd, G_IO_OUT, output_ready, w);
+    writers = g_slist_prepend(writers, w);
+}
+
+    static void
+output_service(channel_T *ch)
+{
+    for (GSList *p = writers; p != NULL; p = p->next)
+    {
+        output_T *w = p->data;
+
+        if (w->source || w->channel != ch->ch_id
+                || w->fd != ch->ch_part[PART_SOCK].ch_fd)
+            continue;
+        output_cancel(ch);
+        channel_send(ch, PART_SOCK, (char_u *)"", 0, "output_service");
+        return;
+    }
+}
+#endif
+
      void
 ch_close_part(channel_T *channel, ch_part_T part)
 {
@@ -1854,6 +1998,10 @@ ch_close_part(channel_T *channel, ch_part_T part)
     if (*fd == INVALID_FD)
 	return;
 
+#ifdef FEAT_GTK_DISPATCH
+    if (part == PART_SOCK)
+        output_cancel(channel);
+#endif
     if (part == PART_SOCK)
 	sock_close(*fd);
     else
@@ -2196,7 +2344,13 @@ channel_write_any_lines(void)
     channel_T	*channel;
 
     FOR_ALL_CHANNELS(channel)
-	channel_write_input(channel);
+    {
+#ifdef FEAT_GTK_DISPATCH
+        if (!textlock)
+            output_service(channel);
+#endif
+        channel_write_input(channel);
+    }
 }
 
 /*
@@ -4724,6 +4878,11 @@ channel_read_json_block(
     ELAPSED_INIT(start_tv);
 #endif
 
+#ifdef FEAT_GTK_DISPATCH
+    gint64 until = g_get_monotonic_time() + (gint64)timeout_arg * 1000;
+    int cooperative = gui.in_use && timeout_arg > 0 && !textlock
+                && mode == CH_MODE_JSON && !channel->ch_keep_open;
+#endif
     ch_log(channel, "Blocking read JSON for id %d", id);
     ++channel_blocking_wait;
 
@@ -4732,6 +4891,10 @@ channel_read_json_block(
 
     for (;;)
     {
+#ifdef FEAT_GTK_DISPATCH
+        if (cooperative && g_get_monotonic_time() >= until)
+            break;
+#endif
 	if (mode == CH_MODE_LSP || mode == CH_MODE_DAP)
 	    // In the "lsp" or "dap" mode, the http header and the json payload
 	    // may be received in multiple messages. So concatenate all the
@@ -4800,6 +4963,22 @@ channel_read_json_block(
 		else if (left < timeout)
 		    timeout = left;
 	    }
+#ifdef FEAT_GTK_DISPATCH
+            if (cooperative && fd != INVALID_FD && timeout > 0
+                    && chanpart->ch_inputHandler)
+            {
+                gint64 left = until - g_get_monotonic_time();
+
+                if (left <= 0)
+                    break;
+                if (gui_host_pause(MIN(timeout, (int)((left + 999) / 1000))))
+                {
+                    gui_host_service_io();
+                    channel_write_any_lines();
+                    continue;
+                }
+            }
+#endif
 	    channel_wait_reading(channel, fd, timeout);
 #ifndef ELAPSED_FUNC
 	    // Without a clock the wait counts as the whole timeout.
@@ -5215,6 +5394,10 @@ channel_send(
 	}
 
 	channel->ch_error = FALSE;
+#ifdef FEAT_GTK_DISPATCH
+        if (part == PART_SOCK && ch_part->ch_nonblocking)
+            output_watch(channel);
+#endif
 	return OK;
     }
 }
